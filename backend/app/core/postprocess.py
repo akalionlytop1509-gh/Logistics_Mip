@@ -110,6 +110,8 @@ def analyze_results(
         domestic_flow = float(results_df.loc[results_df["Is_Export"] != 1, "Flow"].sum())
         served_total_flow = domestic_flow + export_flow
 
+    empty_flow = float(results_df["Empty_Flow"].sum()) if "Empty_Flow" in results_df.columns else 0.0
+
     return {
         "Total_Cost":      float(total_cost),
         "Total_Flow":      int(round(served_total_flow)),
@@ -118,6 +120,7 @@ def analyze_results(
         "Mode_Distribution": mode_dist,
         "Export_Flow":     int(round(export_flow)),
         "Domestic_Flow":   int(round(domestic_flow)),
+        "Empty_Flow":      int(round(empty_flow)),
     }
 
 
@@ -125,6 +128,7 @@ def save_detailed_results(
     results_df: pd.DataFrame,
     metrics: dict,
     folder: str = "results",
+    currency: str = "USD",
 ) -> None:
     """
     Save results to:
@@ -147,14 +151,15 @@ def save_detailed_results(
     )
 
     summary_data = {
-        "Metric": ["Total Cost (VND)", "Total Flow (TEU)", "Active Routes",
-                   "Export Flow (TEU)", "Domestic Flow (TEU)"],
+        "Metric": [f"Total Cost ({currency})", "Total Flow (TEU)", "Active Routes",
+                   "Export Flow (TEU)", "Domestic Flow (TEU)", "Empty Flow (TEU)"],
         "Value":  [
             metrics.get("Total_Cost", 0),
             metrics.get("Total_Flow", 0),
             metrics.get("Route_Count", 0),
             metrics.get("Export_Flow", 0),
             metrics.get("Domestic_Flow", 0),
+            metrics.get("Empty_Flow", 0),
         ],
     }
     summary_df = pd.DataFrame(summary_data)

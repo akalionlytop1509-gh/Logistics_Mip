@@ -20,14 +20,14 @@ def client():
     return TestClient(app)
 
 def test_optimize_endpoint(client):
-    test_file_path = "data/Test.xlsx"
+    test_file_path = "data/Fide.xlsx"
     if not os.path.exists(test_file_path):
-        pytest.skip("Test file not found")
+        pytest.skip("Fide.xlsx not found")
         
     with open(test_file_path, "rb") as f:
         response = client.post(
             "/api/v1/optimize",
-            files={"file": ("Test.xlsx", f, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")},
+            files={"file": ("Fide.xlsx", f, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")},
             data={
                 "k_road": 1.0,
                 "solve_mode": "MIP",

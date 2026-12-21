@@ -98,7 +98,11 @@ def prepare_network_data(results_df, all_arcs_df, supply_map, demand_map, port_n
     if not results_merged.empty:
         results_merged['From'] = results_merged['From'].apply(clean_node_name)
         results_merged['To'] = results_merged['To'].apply(clean_node_name)
-        results_merged = results_merged.groupby(['From', 'To', 'Mode'], as_index=False).agg({'Flow': 'sum'})
+        agg_cols = {'Flow': 'sum'}
+        for col in ('Domestic_Flow', 'Export_Flow', 'Empty_Flow'):
+            if col in results_merged.columns:
+                agg_cols[col] = 'sum'
+        results_merged = results_merged.groupby(['From', 'To', 'Mode'], as_index=False).agg(agg_cols)
 
     # Merge Maps & Info
     supply_merged = {}

@@ -1,4 +1,4 @@
-import plotly.express as px
+﻿import plotly.express as px
 
 COLOR_MAP = {
     "Road": "#868e96",
@@ -232,3 +232,74 @@ def create_scenario_social_cost_chart(feasible_df, currency="VND"):
         margin=dict(t=80, b=40, l=40, r=40)
     )
     return fig
+
+
+
+# ── Container 40' (1 loại chung, màu đỏ) ─────────────────────────────────────
+def _red_bar_figure(x, y, title, y_title="Số container 40' (cont)", tickangle=0):
+    import plotly.graph_objects as go
+    import components.containers as cont
+
+    fig = go.Figure(go.Bar(
+        x=x, y=y,
+        marker_color=cont.CONTAINER_COLOR,
+        text=[f"{v:,.0f}" for v in y],
+        textposition="outside",
+        hovertemplate="%{x}<br>%{y:,.0f} cont 40'<extra></extra>",
+    ))
+    fig.update_layout(
+        title=dict(text=title, x=0.5, xanchor="center", y=0.95),
+        plot_bgcolor="rgba(0,0,0,0)",
+        paper_bgcolor="rgba(0,0,0,0)",
+        xaxis=dict(tickangle=tickangle),
+        yaxis=dict(title=y_title, showgrid=True, gridcolor="#e2e8f0"),
+        showlegend=False,
+        margin=dict(t=55, b=40, l=40, r=20),
+    )
+    return fig
+
+
+def create_container_by_mode_chart(results_df):
+    """Số container 40' theo phương thức vận tải."""
+    if results_df is None or results_df.empty:
+        return None
+    import components.containers as cont
+
+    df = results_df[results_df["Flow"] > 0]
+    if df.empty:
+        return None
+    by_mode = df.groupby("Mode")["Flow"].sum()
+    counts = [cont.teu_to_containers(v) for v in by_mode.values]
+    return _red_bar_figure(list(by_mode.index), counts, "Container 40' theo phương thức")
+
+
+def create_node_container_chart(node_balance: list):
+    """Số container 40' đi vào từng node."""
+    if not node_balance:
+        return None
+    import pandas as pd
+
+    df = pd.DataFrame(node_balance)
+    if df.empty or "inflow_cont" not in df.columns:
+        return None
+    df = df[df["inflow_cont"] > 0].sort_values("inflow_cont", ascending=False)
+    if df.empty:
+        return None
+    return _red_bar_figure(
+        list(df["node_name"]), list(df["inflow_cont"]),
+        "Container 40' đi vào từng node", tickangle=-20,
+    )
+
+
+def create_flow_direction_container_chart(metrics: dict, empty_metrics: dict):
+    """Container 40' theo chiều luồng: đi / về / rỗng."""
+    import components.containers as cont
+
+    dom_teu = float((metrics or {}).get("Domestic_Flow") or 0)
+    exp_teu = float((metrics or {}).get("Export_Flow") or 0)
+    mt_teu = float((empty_metrics or {}).get("empty_flow_total") or (metrics or {}).get("Empty_Flow") or 0)
+    if dom_teu + exp_teu + mt_teu <= 0:
+        return None
+    cats = ["Chiều đi (nhập/nội địa)", "Chiều về (xuất khẩu)", "Container rỗng"]
+    counts = [cont.teu_to_containers(t) for t in (dom_teu, exp_teu, mt_teu)]
+    return _red_bar_figure(cats, counts, "Container 40' theo chiều luồng")

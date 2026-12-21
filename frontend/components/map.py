@@ -1,185 +1,320 @@
+"""Biểu đồ lộ trình tuyến: Sơ đồ luồng (Sankey) và Bản đồ địa lý.
+
+Nguyên tắc hiển thị (giữ thống nhất ở cả 2 dạng):
+- Màu = phương thức vận tải (Road/Rail/Barge/Sea).
+- Độ dày = lưu lượng (TEU).
+- Mỗi lần chỉ xem 1 chiều luồng (đi / về / rỗng) để tránh đan chéo.
+"""
 import math
-import pandas as pd
-import plotly.graph_objects as go
 from collections import defaultdict
+
+import plotly.graph_objects as go
+
 import components.network as net
+import components.containers as cont
 
-# ── Mode → colour ────────────────────────────────────────────────────────────
 MODE_COLOR = {
-    "road":      "#868e96",
-    "rail":      "#2b8a3e",
-    "waterway":  "#e64980",
-    "barge":     "#e64980",
-    "water":     "#e64980",
-    "sea":       "#7950f2",
+    "road": "#868e96",
+    "rail": "#2b8a3e",
+    "waterway": "#e64980",
+    "barge": "#e64980",
+    "water": "#e64980",
+    "sea": "#7950f2",
 }
 
-# ── Node style by type (updated terminology) ─────────────────────────────────
+# key -> (nhãn hiển thị, cột dữ liệu)
+FLOW_TYPES = {
+    "domestic": ("Chiều đi (nhập / nội địa)", "Domestic_Flow"),
+    "export": ("Chiều về (xuất khẩu)", "Export_Flow"),
+    "empty": ("Container rỗng (street-turn)", "Empty_Flow"),
+    "all": ("Tất cả luồng", "Flow"),
+}
+
 NODE_STYLE = {
-    "source":    {"color": "#ff6b6b", "symbol": "circle", "label": "Source"},
-    "sink":      {"color": "#4dabf7", "symbol": "circle", "label": "Sink"},
-    "port":      {"color": "#fab005", "symbol": "square", "label": "Port"},
-    "transship": {"color": "#adb5bd", "symbol": "circle", "label": "Transship"},
+    "port": {"color": "#f59f00", "label": "Cảng"},
+    "source": {"color": "#e03131", "label": "Nguồn hàng (KCN)"},
+    "sink": {"color": "#1971c2", "label": "Điểm nhận hàng"},
+    "transship": {"color": "#495057", "label": "ICD / Trung chuyển"},
 }
-_FALLBACK_STYLE = {"color": "#adb5bd", "symbol": "circle", "label": "Node"}
+_FALLBACK_STYLE = {"color": "#868e96", "label": "Node"}
 
-def build_network_figure(
-    results_df,
-    all_arcs_df,
-    supply_map: dict,
-    demand_map: dict,
-    port_nodes: set = None,
-    nodes_info: dict = None,
-    title: str = "Network (solid = used arcs; dashed = closed candidates)",
-    show_candidate_arcs: bool = False,
-) -> go.Figure:
-    """
-    Build a Plotly network figure using Tier-based Hierarchical Layout.
-    """
-    if all_arcs_df is None or all_arcs_df.empty:
-        return None
 
-    # 1. Prepare data using network engine
-    results_merged, arcs_merged, supply_merged, demand_merged, port_merged, info_merged = net.prepare_network_data(
+def mode_color(mode: str) -> str:
+    return MODE_COLOR.get(str(mode).lower(), "#868e96")
+
+
+def _rgba(hex_color: str, alpha: float) -> str:
+    h = hex_color.lstrip("#")
+    r, g, b = int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16)
+    return f"rgba({r},{g},{b},{alpha})"
+
+
+def prepare_routes(results_df, all_arcs_df, supply_map, demand_map, port_nodes, nodes_info):
+    """Gộp node IMPORT/EXPORT và trả về (routes_df, info, supply, demand, ports)."""
+    results_m, _, supply_m, demand_m, port_m, info_m = net.prepare_network_data(
         results_df, all_arcs_df, supply_map, demand_map, port_nodes, nodes_info
     )
+    return results_m, info_m, supply_m, demand_m, port_m
 
-    # 2. Build node set and Layout
-    nodes_set = set(arcs_merged['From'].astype(str)) | set(arcs_merged['To'].astype(str))
-    pos = net.calculate_tier_layout(nodes_set, info_merged, supply_merged, demand_merged, port_merged)
 
-    # 3. Active flow map
-    active_map = {}
-    if not results_merged.empty:
-        for _, row in results_merged.iterrows():
-            active_map[(str(row['From']), str(row['To']), str(row['Mode']))] = float(row['Flow'] or 0)
+def filter_segments(routes_df, flow_type="domestic", modes=None, focus_node=None):
+    """Trả về list các đoạn tuyến cần vẽ theo bộ lọc."""
+    if routes_df is None or routes_df.empty:
+        return []
+    col = FLOW_TYPES.get(flow_type, FLOW_TYPES["all"])[1]
+    if col not in routes_df.columns:
+        col = "Flow"
+    segs = []
+    for _, r in routes_df.iterrows():
+        u, v, m = str(r["From"]), str(r["To"]), str(r["Mode"])
+        val = float(r.get(col) or 0)
+        if val <= 1e-3:
+            continue
+        if modes and m not in modes:
+            continue
+        if focus_node and focus_node not in (u, v):
+            continue
+        segs.append({
+            "u": u, "v": v, "mode": m, "teu": val,
+            "dom": float(r.get("Domestic_Flow") or 0),
+            "exp": float(r.get("Export_Flow") or 0),
+            "mt": float(r.get("Empty_Flow") or 0),
+        })
+    return segs
 
-    # 4. Create traces
-    traces = []
 
-    # Unused arcs trace
-    cand_x, cand_y = [], []
-    for _, row in arcs_merged.iterrows():
-        u, v, m = str(row['From']), str(row['To']), str(row['Mode'])
-        if active_map.get((u, v, m), 0) <= 1e-3:
-            x0, y0 = pos.get(u, (0, 0))
-            x1, y1 = pos.get(v, (0, 0))
-            cand_x += [x0, x1, None]
-            cand_y += [y0, y1, None]
+def _hover_segment(s):
+    txt = (
+        f"<b>{s['u']} → {s['v']}</b> ({s['mode']})<br>"
+        f"{s['teu']:,.0f} TEU ≈ <b>{cont.teu_to_containers(s['teu']):,.0f} cont 40'</b>"
+    )
+    parts = [(s["dom"], "đi"), (s["exp"], "về"), (s["mt"], "rỗng")]
+    if sum(1 for p, _ in parts if p > 1e-3) > 1:
+        txt += "<br>Gồm: " + " | ".join(f"{lbl} {p:,.0f}" for p, lbl in parts if p > 1e-3)
+    return txt
 
-    if show_candidate_arcs and cand_x:
-        traces.append(go.Scatter(
-            x=cand_x, y=cand_y,
-            mode='lines',
-            line=dict(color='#dee2e6', width=1, dash='dash'),
-            hoverinfo='none',
-            showlegend=True,
-            name='Closed Candidate'
-        ))
 
-    # Active arcs traces
-    pair_groups = defaultdict(list)
-    active_arcs_list = []
-    for _, row in arcs_merged.iterrows():
-        u, v, m = str(row['From']), str(row['To']), str(row['Mode'])
-        flow = active_map.get((u, v, m), 0)
-        if flow > 1e-3:
-            pair = tuple(sorted([u, v]))
-            pair_groups[pair].append((u, v, m))
-            active_arcs_list.append((u, v, m, flow))
+def _node_type(node, info, supply, demand, ports):
+    return net.resolve_node_type(node, info, supply, demand, ports)
 
-    mode_in_legend = set()
-    annotations = []
-    
-    for u, v, m, flow in active_arcs_list:
-        color = MODE_COLOR.get(m.lower(), '#868e96')
-        x0, y0 = pos.get(u, (0, 0))
-        x1, y1 = pos.get(v, (0, 0))
-        
-        pair = tuple(sorted([u, v]))
-        group = pair_groups[pair]
-        n_total = len(group)
-        idx = group.index((u, v, m))
-        
-        base_sep = 0.025 
-        offset_val = (idx - (n_total - 1) / 2.0) * base_sep
-        if u > v: offset_val = -offset_val
 
-        dx, dy = x1 - x0, y1 - y0
-        length = math.sqrt(dx**2 + dy**2) or 1
-        nx, ny = dy / length, -dx / length
-        
-        off_x, off_y = offset_val * nx, offset_val * ny
-        x0_off, y0_off = x0 + off_x, y0 + off_y
-        x1_off, y1_off = x1 + off_x, y1 + off_y
-        
-        traces.append(go.Scatter(
-            x=[x0_off, x1_off, None], y=[y0_off, y1_off, None],
-            mode='lines',
-            line=dict(color=color, width=2),
-            hoverinfo='none',
-            name=m,
-            legendgroup=m,
-            showlegend=(m not in mode_in_legend),
-        ))
-        mode_in_legend.add(m)
-            
-        arr_x, arr_y = x0_off + 0.75 * (x1_off - x0_off), y0_off + 0.75 * (y1_off - y0_off)
-        traces.append(go.Scatter(
-            x=[arr_x], y=[arr_y],
-            mode='text',
-            text=[f"{flow:,.0f}"], # Fixed number format with comma
-            textposition="top center",
-            textfont=dict(color='#0f172a', size=11),
-            hoverinfo='text',
-            hovertext=f"From: {u}<br>To: {v}<br>Mode: {m}<br>Flow: {flow:,.0f}", # Fixed hover
-            showlegend=False
-        ))
-        
-        annotations.append(dict(
-            ax=x0_off + 0.65 * (x1_off - x0_off), ay=y0_off + 0.65 * (y1_off - y0_off), 
-            x=arr_x, y=arr_y,
-            xref='x', yref='y', axref='x', ayref='y',
-            showarrow=True, arrowhead=2, arrowsize=1.2, arrowwidth=2, arrowcolor=color, standoff=0
-        ))
+# ─────────────────────────────────────────────────────────────────────────────
+# 1) SƠ ĐỒ LUỒNG (SANKEY) — không bao giờ đan chéo
+# ─────────────────────────────────────────────────────────────────────────────
+def build_sankey_figure(segments, info, supply, demand, ports, title=""):
+    if not segments:
+        return None
 
-    # Node traces
-    type_groups = {}
-    for node in nodes_set:
-        ntype = net.resolve_node_type(node, info_merged, supply_merged, demand_merged, port_merged)
-        type_groups.setdefault(ntype, []).append(node)
+    nodes = []
+    idx = {}
+    for s in segments:
+        for n in (s["u"], s["v"]):
+            if n not in idx:
+                idx[n] = len(nodes)
+                nodes.append(n)
 
-    for ntype, group in sorted(type_groups.items()):
-        style = NODE_STYLE.get(ntype, _FALLBACK_STYLE)
-        node_x = [pos.get(n, (0, 0))[0] for n in group]
-        node_y = [pos.get(n, (0, 0))[1] for n in group]
-        labels = [info_merged.get(n, {}).get('node_name', n) for n in group]
-        
-        hover_texts = []
-        for n in group:
-            inf = info_merged.get(n, {})
-            ht = f"<b>{inf.get('node_name', n)}</b><br>Type: {ntype.upper()}"
-            if inf.get('tier') is not None: ht += f"<br>Tier: {inf['tier']}"
-            if inf.get('design_cap'): ht += f"<br>Design Cap: {inf['design_cap']:,.0f}" # Fixed formatting
-            hover_texts.append(ht)
+    node_in = defaultdict(float)
+    node_out = defaultdict(float)
+    for s in segments:
+        node_out[s["u"]] += s["teu"]
+        node_in[s["v"]] += s["teu"]
 
-        traces.append(go.Scatter(
-            x=node_x, y=node_y,
-            mode='markers+text',
-            marker=dict(size=30, color=style['color'], symbol=style['symbol'], line=dict(color='#1e293b', width=2)),
-            text=labels, textposition="top center", textfont=dict(size=13, color='#0f172a'),
-            hoverinfo='text', hovertext=hover_texts, name=style['label'],
-        ))
+    node_colors, node_hover = [], []
+    for n in nodes:
+        style = NODE_STYLE.get(_node_type(n, info, supply, demand, ports), _FALLBACK_STYLE)
+        node_colors.append(style["color"])
+        node_hover.append(
+            f"<b>{n}</b> — {style['label']}<br>"
+            f"Vào: {node_in[n]:,.0f} TEU ({cont.teu_to_containers(node_in[n]):,.0f} cont)<br>"
+            f"Ra: {node_out[n]:,.0f} TEU ({cont.teu_to_containers(node_out[n]):,.0f} cont)"
+        )
 
-    fig = go.Figure(data=traces)
+    fig = go.Figure(go.Sankey(
+        arrangement="snap",
+        valueformat=",.0f",
+        valuesuffix=" TEU",
+        node=dict(
+            label=nodes,
+            color=node_colors,
+            pad=22,
+            thickness=18,
+            line=dict(color="#1e293b", width=0.6),
+            customdata=node_hover,
+            hovertemplate="%{customdata}<extra></extra>",
+        ),
+        link=dict(
+            source=[idx[s["u"]] for s in segments],
+            target=[idx[s["v"]] for s in segments],
+            value=[s["teu"] for s in segments],
+            color=[_rgba(mode_color(s["mode"]), 0.55) for s in segments],
+            customdata=[_hover_segment(s) for s in segments],
+            hovertemplate="%{customdata}<extra></extra>",
+        ),
+    ))
     fig.update_layout(
-        title=dict(text=title, x=0.5, font=dict(size=18, color='#0f172a', family='Inter, sans-serif')),
-        showlegend=True, height=900,
-        xaxis=dict(showgrid=False, zeroline=False, showticklabels=False, range=[-0.1, 1.2]),
-        yaxis=dict(showgrid=False, zeroline=False, showticklabels=False, range=[-0.2, 1.2]),
-        plot_bgcolor='#fafafa', paper_bgcolor='white', margin=dict(l=60, r=60, t=80, b=120),
-        legend=dict(orientation="h", yanchor="bottom", y=-0.15, xanchor="center", x=0.5, font=dict(size=13),
-                    bgcolor='#f1f5f9', bordercolor='#cbd5e1', borderwidth=1),
-        annotations=annotations,
+        title=dict(text=title, x=0.5, font=dict(size=15)),
+        height=max(480, 46 * len(nodes)),
+        font=dict(size=13, family="Inter, sans-serif", color="#0f172a"),
+        margin=dict(l=10, r=10, t=50, b=10),
+        paper_bgcolor="white",
+    )
+    return fig
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# 2) BẢN ĐỒ ĐỊA LÝ — vị trí thật theo Latitude/Longitude trong sheet Nodes
+# ─────────────────────────────────────────────────────────────────────────────
+def has_coordinates(info, nodes):
+    return bool(nodes) and all(
+        info.get(n, {}).get("latitude") is not None and info.get(n, {}).get("longitude") is not None
+        for n in nodes
+    )
+
+
+def _curve(p0, p1, offset_frac, n_pts=24):
+    """Đường cong Bezier bậc 2 giữa p0, p1 (toạ độ đã chiếu phẳng)."""
+    (x0, y0), (x1, y1) = p0, p1
+    dx, dy = x1 - x0, y1 - y0
+    length = math.hypot(dx, dy) or 1e-9
+    nx_, ny_ = -dy / length, dx / length
+    cx = (x0 + x1) / 2 + nx_ * offset_frac * length
+    cy = (y0 + y1) / 2 + ny_ * offset_frac * length
+    pts = []
+    for i in range(n_pts + 1):
+        t = i / n_pts
+        a, b, c = (1 - t) ** 2, 2 * (1 - t) * t, t ** 2
+        pts.append((a * x0 + b * cx + c * x1, a * y0 + b * cy + c * y1))
+    return pts, (cx, cy), length
+
+
+def _arrow_head(pts, length, at=0.62):
+    """2 nét mũi tên tại vị trí `at` của đường cong."""
+    i = max(1, min(len(pts) - 1, int(at * (len(pts) - 1))))
+    (xa, ya), (xb, yb) = pts[i - 1], pts[i]
+    ang = math.atan2(yb - ya, xb - xa)
+    size = min(0.06 * length, 0.035)
+    left = (xb - size * math.cos(ang - 0.45), yb - size * math.sin(ang - 0.45))
+    right = (xb - size * math.cos(ang + 0.45), yb - size * math.sin(ang + 0.45))
+    return [left, (xb, yb), right]
+
+
+def build_geo_figure(segments, info, supply, demand, ports, all_nodes=None, show_labels=True, title=""):
+    nodes = set(all_nodes or [])
+    for s in segments:
+        nodes.update([s["u"], s["v"]])
+    if not has_coordinates(info, nodes):
+        return None
+
+    lat0 = sum(info[n]["latitude"] for n in nodes) / len(nodes)
+    kx = math.cos(math.radians(lat0))
+
+    def proj(n):
+        return (info[n]["longitude"] * kx, info[n]["latitude"])
+
+    def unproj(p):
+        return (p[0] / kx, p[1])  # (lon, lat)
+
+    # Gom nhóm theo cặp node để tách đường song song
+    pair_groups = defaultdict(list)
+    for i, s in enumerate(segments):
+        pair_groups[tuple(sorted([s["u"], s["v"]]))].append(i)
+
+    max_teu = max((s["teu"] for s in segments), default=1.0) or 1.0
+    traces, mid_lon, mid_lat, mid_txt, mid_hover, mid_color = [], [], [], [], [], []
+    modes_in_legend = set()
+
+    for pair, ids in pair_groups.items():
+        a, b = pair
+        same_dir_count = defaultdict(int)
+        for i in ids:
+            s = segments[i]
+            forward = (s["u"], s["v"]) == (a, b)
+            k = same_dir_count[forward]
+            same_dir_count[forward] += 1
+            # Chiều a→b cong một phía, chiều b→a cong phía còn lại
+            offset = (0.14 + 0.10 * k) * (1 if forward else -1)
+            p0, p1 = proj(a), proj(b)
+            pts, ctrl, length = _curve(p0, p1, offset)
+            if not forward:
+                pts = pts[::-1]
+            head = _arrow_head(pts, length)
+
+            coords = [unproj(p) for p in pts] + [(None, None)] + [unproj(p) for p in head]
+            color = mode_color(s["mode"])
+            width = 1.8 + 7.0 * math.sqrt(s["teu"] / max_teu)
+            traces.append(go.Scattermap(
+                lon=[c[0] for c in coords], lat=[c[1] for c in coords],
+                mode="lines",
+                line=dict(color=color, width=width),
+                hoverinfo="skip",
+                name=s["mode"], legendgroup=s["mode"],
+                showlegend=s["mode"] not in modes_in_legend,
+            ))
+            modes_in_legend.add(s["mode"])
+
+            mid = unproj(pts[len(pts) // 2])
+            mid_lon.append(mid[0])
+            mid_lat.append(mid[1])
+            mid_txt.append(f"{s['teu'] / 1000:,.0f}k" if s["teu"] >= 1000 else f"{s['teu']:,.0f}")
+            mid_hover.append(_hover_segment(s))
+            mid_color.append(color)
+
+    traces.append(go.Scattermap(
+        lon=mid_lon, lat=mid_lat,
+        mode="markers+text" if show_labels else "markers",
+        marker=dict(size=9, color=mid_color),
+        text=mid_txt, textposition="top center",
+        textfont=dict(size=11, color="#0f172a"),
+        hovertext=mid_hover, hoverinfo="text",
+        showlegend=False,
+    ))
+
+    node_in, node_out = defaultdict(float), defaultdict(float)
+    for s in segments:
+        node_out[s["u"]] += s["teu"]
+        node_in[s["v"]] += s["teu"]
+
+    by_type = defaultdict(list)
+    for n in sorted(nodes):
+        by_type[_node_type(n, info, supply, demand, ports)].append(n)
+    for ntype, group in by_type.items():
+        style = NODE_STYLE.get(ntype, _FALLBACK_STYLE)
+        traces.append(go.Scattermap(
+            lon=[info[n]["longitude"] for n in group],
+            lat=[info[n]["latitude"] for n in group],
+            mode="markers+text",
+            marker=dict(size=16, color=style["color"]),
+            text=group, textposition="bottom right",
+            textfont=dict(size=12, color="#0f172a"),
+            hovertext=[
+                f"<b>{n}</b> — {style['label']}<br>"
+                f"Vào: {node_in[n]:,.0f} TEU ({cont.teu_to_containers(node_in[n]):,.0f} cont 40')<br>"
+                f"Ra: {node_out[n]:,.0f} TEU ({cont.teu_to_containers(node_out[n]):,.0f} cont 40')"
+                for n in group
+            ],
+            hoverinfo="text",
+            name=style["label"],
+        ))
+
+    lons = [info[n]["longitude"] for n in nodes]
+    lats = [info[n]["latitude"] for n in nodes]
+    span_lon = max(max(lons) - min(lons), 0.02) * 1.35
+    span_lat = max(max(lats) - min(lats), 0.02) * 1.35
+    zoom = min(math.log2(360 * (1100 / 256) / span_lon), math.log2(170 * (620 / 256) / span_lat))
+
+    fig = go.Figure(traces)
+    fig.update_layout(
+        title=dict(text=title, x=0.5, font=dict(size=15)),
+        map=dict(
+            style="carto-positron",
+            center=dict(lon=(max(lons) + min(lons)) / 2, lat=(max(lats) + min(lats)) / 2),
+            zoom=max(1.0, min(zoom, 14.0)),
+        ),
+        height=680,
+        margin=dict(l=0, r=0, t=45, b=0),
+        legend=dict(
+            orientation="h", yanchor="bottom", y=0.01, xanchor="left", x=0.01,
+            bgcolor="rgba(255,255,255,0.88)", bordercolor="#cbd5e1", borderwidth=1,
+        ),
     )
     return fig

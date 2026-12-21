@@ -22,6 +22,8 @@ async def optimize_network(
     solve_mode: str = Form("MIP"),
     use_hub_capacity: bool = Form(False),
     use_co2: bool = Form(False),
+    use_empty_reposition: bool = Form(False),
+    empty_cost_ratio: float = Form(0.7),
 ):
     try:
         if not file.filename or not file.filename.lower().endswith(".xlsx"):
@@ -44,6 +46,8 @@ async def optimize_network(
             solve_mode=solve_mode,
             use_hub_capacity=use_hub_capacity,
             use_co2=use_co2,
+            use_empty_reposition=use_empty_reposition,
+            empty_cost_ratio=empty_cost_ratio,
         )
 
         return result
