@@ -1,4 +1,13 @@
-from frontend.scenario_manager import summarize_scenario_result
+from frontend.scenario_manager import SCENARIOS, summarize_scenario_result
+
+
+def test_all_scenarios_enable_mip_hub_co2_and_empty_reposition():
+    assert len(SCENARIOS) > 0
+    for cfg in SCENARIOS:
+        assert cfg["solver_strategy"] == "MIP"
+        assert cfg["use_hub_capacity"] is True
+        assert cfg["use_co2"] is True
+        assert cfg["use_empty_reposition"] is True
 
 
 def test_summarize_optimal_response():

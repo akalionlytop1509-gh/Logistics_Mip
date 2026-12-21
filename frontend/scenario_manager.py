@@ -4,37 +4,41 @@ SCENARIOS = [
         "k_road": 1.0,
         "use_hub_capacity": True,
         "use_co2": True,
-        "solver_strategy": "MIP",  
+        "use_empty_reposition": True,
+        "solver_strategy": "MIP",
     },
     {
         "name": "Scenario 1",
         "k_road": 0.6,
         "use_hub_capacity": True,
         "use_co2": True,
-        "solver_strategy": "MIP",  
+        "use_empty_reposition": True,
+        "solver_strategy": "MIP",
     },
     {
         "name": "Scenario 2",
         "k_road": 0.4,
         "use_hub_capacity": True,
         "use_co2": True,
-        "solver_strategy": "MIP",  
+        "use_empty_reposition": True,
+        "solver_strategy": "MIP",
     },
     {
         "name": "Scenario 3",
         "k_road": 0.1,
         "use_hub_capacity": True,
         "use_co2": True,
-        "solver_strategy": "MIP", 
+        "use_empty_reposition": True,
+        "solver_strategy": "MIP",
     },
     {
         "name": "Scenario 4",
         "k_road": 0,
         "use_hub_capacity": True,
         "use_co2": True,
+        "use_empty_reposition": True,
         "solver_strategy": "MIP",
     },
-    
 ]
 
 

@@ -529,8 +529,8 @@ with tab_analysis:
 with tab_compare:
     st.markdown("#### So sánh các kịch bản chuẩn")
     st.caption(
-        "Chạy lần lượt các mức giới hạn đường bộ (100% → 0%), có công suất hub và CO₂, trên cùng file dữ liệu. "
-        "Thiết lập container rỗng lấy theo Bước 2."
+        "Chạy lần lượt các mức giới hạn đường bộ (100% → 0%) với MIP, công suất hub, CO₂ và điều tiết container rỗng đều bật "
+        "(hệ số chi phí chở rỗng lấy theo Bước 2)."
     )
     if st.button("▶ Chạy so sánh kịch bản", type="primary"):
         rows, flows, errors = [], {}, []
@@ -544,8 +544,8 @@ with tab_compare:
                     solve_mode=strategy,
                     use_hub_capacity=cfg["use_hub_capacity"],
                     use_co2=cfg["use_co2"],
-                    use_empty_reposition=params["use_empty_reposition"],
-                    empty_cost_ratio=params["empty_cost_ratio"],
+                    use_empty_reposition=cfg.get("use_empty_reposition", True),
+                    empty_cost_ratio=cfg.get("empty_cost_ratio", params["empty_cost_ratio"]),
                 )
             except Exception as e:
                 errors.append(f"{cfg['name']}: {e}")
