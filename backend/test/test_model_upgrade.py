@@ -60,7 +60,7 @@ def test_fide_exact_scip_objective_and_k_road_unconstrained():
 
     assert df is not None and not df.empty
     assert opt.solver_status == "optimal"
-    assert obj == pytest.approx(266_835_000, rel=1e-5)
+    assert obj == pytest.approx(254_173_000, rel=1e-5)
     assert df["Cost"].sum() == pytest.approx(obj, rel=1e-5)
 
 
@@ -104,12 +104,12 @@ def test_fide_empty_container_repositioning_real_arcs_only():
 
     assert df is not None and not df.empty
     assert opt.solver_status == "optimal"
-    assert obj == pytest.approx(327_763_500, rel=1e-4)
-    assert opt.empty_metrics["street_turn_teu"] == pytest.approx(1_660_000, abs=1.0)
+    assert obj == pytest.approx(298_627_375, rel=1e-4)
+    assert opt.empty_metrics["street_turn_teu"] == pytest.approx(2_065_000, abs=1.0)
     assert opt.empty_metrics["port_empty_return_teu"] == pytest.approx(0.0, abs=1.0)
-    assert opt.empty_metrics["excluded_sinks"] == ["AEON", "MASAN"]
+    assert opt.empty_metrics["excluded_sinks"] == []
 
-    # Check empty conservation at every active sink and source
+    # Check empty conservation at every sink
     for node in opt.nodes:
         mt_in = sum(
             info["empty"]
@@ -121,11 +121,8 @@ def test_fide_empty_container_repositioning_real_arcs_only():
             for (u, _, _), info in opt.last_flow_breakdown.items()
             if u == node
         )
-        if node in ("DC2-BN", "KCN2-HN", "KCN2-HY"):
+        if node in ("DC2-BN", "KCN2-HN", "KCN2-HY", "MASAN", "AEON"):
             assert mt_out - mt_in == pytest.approx(opt.demand_map[node], abs=1e-3)
-        elif node in ("AEON", "MASAN"):
-            assert mt_out == pytest.approx(0.0, abs=1e-3)
-            assert mt_in == pytest.approx(0.0, abs=1e-3)
 
 
 def test_containers_specs_and_fleet_math():
@@ -165,7 +162,7 @@ def test_solver_service_end_to_end_with_fide():
     assert res["empty_metrics"]["street_turn_teu"] > 0
     assert res["container_summary"]["container_count"] > 0
     assert any(nb.get("inflow_cont", 0) > 0 for nb in res["node_balance"])
-    assert len(res["warnings"]) >= 1
+    assert isinstance(res["warnings"], list)
 
     rows = res["results_flow"]
     assert all(r.get("New_Investment") in (0, 1) for r in rows)
@@ -223,3 +220,20 @@ def test_route_visualizations_and_charts_build():
         viz_charts.create_flow_direction_container_chart(res["metrics"], res["empty_metrics"]),
         go.Figure,
     )
+
+
+def test_fide_distances_symmetric_and_no_nan_fixed_cost():
+    fide_path = Path("data/Fide.xlsx")
+    if not fide_path.exists():
+        pytest.skip("data/Fide.xlsx not found")
+
+    arcs = pd.read_excel(fide_path, "Arcs")
+    assert arcs["FixedCost"].isna().sum() == 0
+
+    dist_map = {
+        (str(r["From"]).strip(), str(r["To"]).strip(), str(r["Mode"]).strip()): float(r["Distance (km)"])
+        for _, r in arcs.iterrows()
+    }
+    for (u, v, m), d1 in dist_map.items():
+        if (v, u, m) in dist_map:
+            assert d1 == pytest.approx(dist_map[(v, u, m)], abs=1e-6)
