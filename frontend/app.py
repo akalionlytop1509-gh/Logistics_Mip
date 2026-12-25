@@ -25,7 +25,11 @@ import components.map as viz_map
 import components.charts as viz_charts
 import components.containers as viz_cont
 
-if "annualize_fixed_cost" not in inspect.signature(api_client.optimize_network).parameters:
+if (
+    "annualize_fixed_cost" not in inspect.signature(api_client.optimize_network).parameters
+    or not hasattr(viz_charts, "create_pareto_tradeoff_chart")
+    or len(getattr(scenario_manager, "SCENARIOS", [])) > 0
+):
     for _mod_name in (
         "app.core.optimizer",
         "app.core.postprocess",

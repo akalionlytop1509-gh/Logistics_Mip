@@ -1,3 +1,5 @@
+import importlib
+import inspect
 import os
 import sys
 from pathlib import Path
@@ -51,8 +53,17 @@ def _run_optimization_direct(
         sys.path.remove(str(_BACKEND_DIR))
     sys.path.insert(0, str(_BACKEND_DIR))
 
-    from app.services.solver_service import run_optimization
-    return run_optimization(
+    from app.services import solver_service
+    if "annualize_fixed_cost" not in inspect.signature(solver_service.run_optimization).parameters:
+        for _mod_name in ("app.core.optimizer", "app.core.postprocess", "app.services.solver_service"):
+            _mod = sys.modules.get(_mod_name)
+            if _mod is not None:
+                try:
+                    importlib.reload(_mod)
+                except Exception:
+                    pass
+        from app.services import solver_service
+    return solver_service.run_optimization(
         file_bytes=file_bytes,
         k_road=k_road,
         solve_mode=solve_mode,
