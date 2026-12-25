@@ -39,6 +39,10 @@ def _run_optimization_direct(
     use_co2=False,
     use_empty_reposition=False,
     empty_cost_ratio=0.7,
+    annualize_fixed_cost=False,
+    discount_rate=None,
+    project_life_years=None,
+    carbon_price_per_ton=None,
 ):
     if "app" in sys.modules and not hasattr(sys.modules["app"], "__path__"):
         del sys.modules["app"]
@@ -56,6 +60,10 @@ def _run_optimization_direct(
         use_co2=use_co2,
         use_empty_reposition=use_empty_reposition,
         empty_cost_ratio=empty_cost_ratio,
+        annualize_fixed_cost=annualize_fixed_cost,
+        discount_rate=discount_rate,
+        project_life_years=project_life_years,
+        carbon_price_per_ton=carbon_price_per_ton,
     )
 
 
@@ -67,6 +75,10 @@ def optimize_network(
     use_co2=False,
     use_empty_reposition=False,
     empty_cost_ratio=0.7,
+    annualize_fixed_cost=False,
+    discount_rate=None,
+    project_life_years=None,
+    carbon_price_per_ton=None,
 ):
     api_base_url = _get_config("API_BASE_URL", "")
 
@@ -79,6 +91,10 @@ def optimize_network(
             use_co2=use_co2,
             use_empty_reposition=use_empty_reposition,
             empty_cost_ratio=empty_cost_ratio,
+            annualize_fixed_cost=annualize_fixed_cost,
+            discount_rate=discount_rate,
+            project_life_years=project_life_years,
+            carbon_price_per_ton=carbon_price_per_ton,
         )
 
     url = f"{api_base_url.rstrip('/')}/optimize"
@@ -92,7 +108,14 @@ def optimize_network(
         "use_co2": use_co2,
         "use_empty_reposition": use_empty_reposition,
         "empty_cost_ratio": empty_cost_ratio,
+        "annualize_fixed_cost": annualize_fixed_cost,
     }
+    if discount_rate is not None:
+        data["discount_rate"] = discount_rate
+    if project_life_years is not None:
+        data["project_life_years"] = project_life_years
+    if carbon_price_per_ton is not None:
+        data["carbon_price_per_ton"] = carbon_price_per_ton
 
     try:
         session = requests.Session()
@@ -121,6 +144,10 @@ def optimize_network(
                 use_co2=use_co2,
                 use_empty_reposition=use_empty_reposition,
                 empty_cost_ratio=empty_cost_ratio,
+                annualize_fixed_cost=annualize_fixed_cost,
+                discount_rate=discount_rate,
+                project_life_years=project_life_years,
+                carbon_price_per_ton=carbon_price_per_ton,
             )
         except Exception as direct_err:
             raise Exception(f"Could not connect to backend API ({e}) and direct execution failed: {direct_err}")

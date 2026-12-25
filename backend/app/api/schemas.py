@@ -10,6 +10,7 @@ class OptimizeResponse(BaseModel):
     objective_value: float
     co2_total: Optional[float] = None
     cost_breakdown: Optional[Dict[str, Any]] = None
+    annualization_info: Optional[Dict[str, Any]] = None
     empty_metrics: Optional[Dict[str, Any]] = None
     container_summary: Optional[Dict[str, Any]] = None
     warnings: Optional[List[str]] = None

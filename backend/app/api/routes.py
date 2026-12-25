@@ -24,6 +24,10 @@ async def optimize_network(
     use_co2: bool = Form(False),
     use_empty_reposition: bool = Form(False),
     empty_cost_ratio: float = Form(0.7),
+    annualize_fixed_cost: bool = Form(False),
+    discount_rate: float = Form(None),
+    project_life_years: float = Form(None),
+    carbon_price_per_ton: float = Form(None),
 ):
     try:
         if not file.filename or not file.filename.lower().endswith(".xlsx"):
@@ -48,6 +52,10 @@ async def optimize_network(
             use_co2=use_co2,
             use_empty_reposition=use_empty_reposition,
             empty_cost_ratio=empty_cost_ratio,
+            annualize_fixed_cost=annualize_fixed_cost,
+            discount_rate=discount_rate,
+            project_life_years=project_life_years,
+            carbon_price_per_ton=carbon_price_per_ton,
         )
 
         return result

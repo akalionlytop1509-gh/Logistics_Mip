@@ -70,8 +70,31 @@ def analyze_results(
     if results_df is None or results_df.empty:
         return {"Status": "Infeasible"}
 
-    mode_dist = results_df.groupby("Mode")["Flow"].sum().to_dict()
-    mode_dist = {k: int(v) for k, v in mode_dist.items()}
+    loaded_col = "Loaded_Flow" if "Loaded_Flow" in results_df.columns else "Flow"
+    mode_dist = results_df.groupby("Mode")[loaded_col].sum().to_dict()
+    mode_dist = {k: int(round(v)) for k, v in mode_dist.items()}
+
+    if "Loaded_TEU_km" in results_df.columns:
+        mode_teu_km = {
+            k: round(float(v), 2)
+            for k, v in results_df.groupby("Mode")["Loaded_TEU_km"].sum().to_dict().items()
+        }
+    else:
+        mode_teu_km = {k: float(v) for k, v in mode_dist.items()}
+
+    total_loaded_teu_km = float(sum(mode_teu_km.values()))
+    mode_share_teu_km_pct = {
+        k: round(v / total_loaded_teu_km * 100.0, 2) if total_loaded_teu_km > 0 else 0.0
+        for k, v in mode_teu_km.items()
+    }
+    empty_mode_teu_km = (
+        {
+            k: round(float(v), 2)
+            for k, v in results_df.groupby("Mode")["Empty_TEU_km"].sum().to_dict().items()
+        }
+        if "Empty_TEU_km" in results_df.columns
+        else {}
+    )
     network_flow = float(results_df["Flow"].sum())
 
     # Export vs domestic split
@@ -113,14 +136,18 @@ def analyze_results(
     empty_flow = float(results_df["Empty_Flow"].sum()) if "Empty_Flow" in results_df.columns else 0.0
 
     return {
-        "Total_Cost":      float(total_cost),
-        "Total_Flow":      int(round(served_total_flow)),
-        "Network_Flow":    int(round(network_flow)),
-        "Route_Count":     int(len(results_df)),
-        "Mode_Distribution": mode_dist,
-        "Export_Flow":     int(round(export_flow)),
-        "Domestic_Flow":   int(round(domestic_flow)),
-        "Empty_Flow":      int(round(empty_flow)),
+        "Total_Cost":                  float(total_cost),
+        "Total_Flow":                  int(round(served_total_flow)),
+        "Network_Flow":                int(round(network_flow)),
+        "Route_Count":                 int(len(results_df)),
+        "Mode_Distribution":           mode_dist,
+        "Mode_Distribution_TEU_km":    mode_teu_km,
+        "Mode_Share_TEU_km_Pct":       mode_share_teu_km_pct,
+        "Total_Loaded_TEU_km":         round(total_loaded_teu_km, 2),
+        "Empty_Mode_Distribution_TEU_km": empty_mode_teu_km,
+        "Export_Flow":                 int(round(export_flow)),
+        "Domestic_Flow":               int(round(domestic_flow)),
+        "Empty_Flow":                  int(round(empty_flow)),
     }
 
 

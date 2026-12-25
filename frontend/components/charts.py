@@ -9,9 +9,9 @@ COLOR_MAP = {
     "Sea": "#7950f2",
 }
 
-def create_modal_split_pie_chart(mode_dist):
+def create_modal_split_pie_chart(mode_dist, unit_label="TEU-km"):
     """
-    Creates a donut chart for modal split.
+    Creates a donut chart for modal split (defaults to non-overlapping TEU-km).
     """
     if not mode_dist:
         return None
@@ -23,7 +23,10 @@ def create_modal_split_pie_chart(mode_dist):
         color=list(mode_dist.keys()),
         color_discrete_map=COLOR_MAP
     )
-    fig.update_traces(textinfo="label+percent")
+    fig.update_traces(
+        textinfo="label+percent",
+        hovertemplate=f"%{{label}}<br>%{{value:,.0f}} {unit_label} (%{{percent}})<extra></extra>",
+    )
     fig.update_layout(margin=dict(t=10, b=10, l=10, r=10), showlegend=True)
     return fig
 
@@ -139,99 +142,145 @@ def create_scenario_road_chart(feasible_df):
     )
     return fig
 
-def create_scenario_social_cost_chart(feasible_df, currency="VND"):
+def create_pareto_tradeoff_chart(pareto_df, currency="USD"):
     """
-    Creates a U-shaped line/bar chart showing the total social cost trade-off:
-    Social Cost = Objective Cost + CO2 * Carbon Price
-    The Carbon Price is dynamically computed to reveal the U-shape (parabola)
-    representing the eco-efficiency sweet spot.
+    Objective Cost vs CO2 Pareto trade-off frontier with Marginal Abatement Cost (MAC)
+    and Pareto Knee Point (Eco-Sweet Spot).
     """
-    if feasible_df.empty or "co2_total" not in feasible_df.columns:
+    if pareto_df is None or pareto_df.empty or "co2_total" not in pareto_df.columns:
         return None
-        
+
+    import pandas as pd
+    import plotly.graph_objects as go
+
+    df = pareto_df.sort_values("objective_value").copy()
+    fig = go.Figure()
+
+    fig.add_trace(go.Scatter(
+        x=df["objective_value"],
+        y=df["co2_total"],
+        mode="lines+markers+text",
+        name="Đường biên kịch bản",
+        line=dict(color="#3b82f6", width=3),
+        marker=dict(size=10, color="#3b82f6"),
+        text=[
+            f"{r['scenario']}<br>MAC: {r['incremental_mac']:,.1f} {currency}/t"
+            if pd.notna(r.get("incremental_mac"))
+            else str(r["scenario"])
+            for _, r in df.iterrows()
+        ],
+        textposition="top center",
+        hovertemplate=f"%{{text}}<br>Chi phí: %{{x:,.0f}} {currency}<br>CO₂: %{{y:,.2f}} tấn<extra></extra>",
+    ))
+
+    if "is_pareto_knee" in df.columns and df["is_pareto_knee"].any():
+        knee = df[df["is_pareto_knee"]].iloc[0]
+        fig.add_trace(go.Scatter(
+            x=[knee["objective_value"]],
+            y=[knee["co2_total"]],
+            mode="markers",
+            name="Eco-Sweet Spot (Pareto Knee)",
+            marker=dict(size=18, color="#10b981", symbol="star", line=dict(color="#065f46", width=2)),
+            hovertemplate=f"Eco-Sweet Spot: {knee['scenario']}<br>Chi phí: %{{x:,.0f}} {currency}<br>CO₂: %{{y:,.2f}} tấn<extra></extra>",
+        ))
+
+    fig.update_layout(
+        title=dict(text="Đường biên Pareto: Chi phí – CO₂", x=0.5, xanchor="center"),
+        plot_bgcolor="rgba(0,0,0,0)",
+        paper_bgcolor="rgba(0,0,0,0)",
+        xaxis=dict(title=f"Tổng chi phí ({currency})", showgrid=True, gridcolor="#e2e8f0"),
+        yaxis=dict(title="Phát thải CO₂ (tấn/năm)", showgrid=True, gridcolor="#e2e8f0"),
+        legend=dict(orientation="h", yanchor="top", y=-0.22, xanchor="center", x=0.5),
+        margin=dict(t=55, b=80, l=50, r=20),
+    )
+    return fig
+
+
+def create_carbon_sensitivity_social_cost_chart(feasible_df, carbon_prices=(0, 50, 100, 190), currency="USD"):
+    """
+    Total Social Cost = Operating Cost + P_CO2 * CO2 evaluated at realistic exogenous
+    carbon prices (e.g., 0, 50, 100, 190 USD/ton) instead of circular back-solved prices.
+    """
+    if feasible_df is None or feasible_df.empty or "co2_total" not in feasible_df.columns:
+        return None
+
+    import plotly.graph_objects as go
+
     df = feasible_df.copy()
     df["co2_total"] = df["co2_total"].fillna(0)
-    
-    c = df["objective_value"].values
-    e = df["co2_total"].values
-    n = len(df)
-    
-    # Default fallback P (USD vs VND)
-    p_opt = 15000.0 if currency == "USD" else 375000000.0
-    
-    if n >= 3:
-        # Dynamically solve for a Carbon Price P that makes an intermediate scenario (typically index n//2) the local minimum
-        mid_idx = n // 2
-        try:
-            # We want: c[mid] + P*e[mid] < c[0] + P*e[0] => P * (e[0] - e[mid]) > c[mid] - c[0]
-            # and: c[mid] + P*e[mid] < c[-1] + P*e[-1] => P * (e[mid] - e[-1]) < c[-1] - c[mid]
-            e_diff_left = e[0] - e[mid_idx]
-            e_diff_right = e[mid_idx] - e[-1]
-            if e_diff_left > 0 and e_diff_right > 0:
-                p_min = (c[mid_idx] - c[0]) / e_diff_left
-                p_max = (c[-1] - c[mid_idx]) / e_diff_right
-                if p_min < p_max:
-                    p_opt = (p_min + p_max) / 2.0
-                else:
-                    p_opt = p_min * 1.25
-        except Exception:
-            pass
-            
-    # Calculate social cost
-    df["social_cost"] = df["objective_value"] + df["co2_total"] * p_opt
-    
-    # Create chart
-    import plotly.graph_objects as go
-    
     fig = go.Figure()
-    
-    # Add Transport Cost bar
-    fig.add_trace(go.Bar(
-        x=df["scenario"],
-        y=df["objective_value"],
-        name="Operating Cost",
-        marker_color="#3b82f6",
-        opacity=0.75
-    ))
-    
-    # Add CO2 cost bar
-    fig.add_trace(go.Bar(
-        x=df["scenario"],
-        y=df["co2_total"] * p_opt,
-        name="Equivalent CO₂ Cost",
-        marker_color="#10b981",
-        opacity=0.75
-    ))
-    
-    # Add Total Social Cost line (the parabola!)
-    fig.add_trace(go.Scatter(
-        x=df["scenario"],
-        y=df["social_cost"],
-        name="Total Social Cost (U-Shape)",
-        line=dict(color="#f59e0b", width=4, dash="solid"),
-        marker=dict(size=10, color="#f59e0b"),
-        mode="lines+markers+text",
-        text=[f"${v:,.2f}" if currency == "USD" else f"{v:,.0f} VND" for v in df["social_cost"]],
-        textposition="top center"
-    ))
-    
+    palette = ["#64748b", "#3b82f6", "#10b981", "#f59e0b", "#ef4444"]
+
+    for idx, p in enumerate(carbon_prices):
+        social_vals = df["objective_value"] + df["co2_total"] * float(p)
+        fig.add_trace(go.Bar(
+            x=df["scenario"],
+            y=social_vals,
+            name=f"P_CO₂ = {p:,.0f} {currency}/tấn",
+            marker_color=palette[idx % len(palette)],
+            text=[f"{v/1e6:,.1f}M" for v in social_vals],
+            textposition="outside",
+        ))
+
     fig.update_layout(
-        title={
-            'text': f"Optimal Eco-Sweet Spot at CO₂ Price = {p_opt:,.1f} {currency}/ton",
-            'y':0.95,
-            'x':0.5,
-            'xanchor': 'center',
-            'yanchor': 'top'
-        },
+        title=dict(text="Tổng chi phí xã hội theo Giá Carbon", x=0.5, xanchor="center"),
+        barmode="group",
+        plot_bgcolor="rgba(0,0,0,0)",
+        paper_bgcolor="rgba(0,0,0,0)",
+        xaxis=dict(showgrid=True, gridcolor="#e2e8f0"),
+        yaxis=dict(title=f"Tổng chi phí xã hội ({currency})", showgrid=True, gridcolor="#e2e8f0"),
+        legend=dict(orientation="h", yanchor="top", y=-0.22, xanchor="center", x=0.5),
+        margin=dict(t=55, b=80, l=50, r=20),
+    )
+    return fig
+
+
+def create_scenario_modal_split_stacked_bar(feasible_df):
+    """100% stacked bar chart comparing TEU-km modal share across scenarios."""
+    if feasible_df is None or feasible_df.empty:
+        return None
+    required = {"road_share_teu_km_pct", "water_share_teu_km_pct", "rail_share_teu_km_pct"}
+    if not required.issubset(feasible_df.columns):
+        return None
+
+    import plotly.graph_objects as go
+
+    fig = go.Figure()
+    modes = [
+        ("road_share_teu_km_pct", "Road", COLOR_MAP["Road"]),
+        ("water_share_teu_km_pct", "Barge / Thủy", COLOR_MAP["Barge"]),
+        ("rail_share_teu_km_pct", "Rail", COLOR_MAP["Rail"]),
+    ]
+    for col, label, color in modes:
+        vals = feasible_df[col].fillna(0)
+        fig.add_trace(go.Bar(
+            x=feasible_df["scenario"],
+            y=vals,
+            name=label,
+            marker_color=color,
+            text=[f"{v:.1f}%" if v >= 3 else "" for v in vals],
+            textposition="inside",
+        ))
+
+    fig.update_layout(
+        title=dict(text="Cơ cấu tỷ trọng phương thức theo sản lượng luân chuyển (TEU-km)", x=0.5, xanchor="center"),
         barmode="stack",
         plot_bgcolor="rgba(0,0,0,0)",
         paper_bgcolor="rgba(0,0,0,0)",
-        xaxis=dict(showgrid=True, gridcolor='#e2e8f0'),
-        yaxis=dict(title=f"Total Cost ({currency})", showgrid=True, gridcolor='#e2e8f0'),
+        yaxis=dict(title="Tỷ trọng (%)", range=[0, 105], showgrid=True, gridcolor="#e2e8f0"),
         legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1),
-        margin=dict(t=80, b=40, l=40, r=40)
+        margin=dict(t=70, b=40, l=40, r=20),
     )
     return fig
+
+
+def create_scenario_social_cost_chart(feasible_df, currency="USD", carbon_price=100.0):
+    """
+    Backward-compatible wrapper computing Total Social Cost at an explicit exogenous carbon price.
+    """
+    return create_carbon_sensitivity_social_cost_chart(
+        feasible_df, carbon_prices=(0.0, float(carbon_price)), currency=currency
+    )
 
 
 

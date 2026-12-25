@@ -1,13 +1,45 @@
-from frontend.scenario_manager import SCENARIOS, summarize_scenario_result
+from frontend.scenario_manager import (
+    SCENARIOS,
+    compute_pareto_and_mac,
+    make_scenario_config,
+    summarize_scenario_result,
+)
 
 
-def test_all_scenarios_enable_mip_hub_co2_and_empty_reposition():
-    assert len(SCENARIOS) > 0
-    for cfg in SCENARIOS:
-        assert cfg["solver_strategy"] == "MIP"
-        assert cfg["use_hub_capacity"] is True
-        assert cfg["use_co2"] is True
-        assert cfg["use_empty_reposition"] is True
+def test_manual_scenarios_start_empty_and_builder_creates_valid_config():
+    assert SCENARIOS == []
+    cfg = make_scenario_config(
+        name="Custom KB2",
+        k_road=0.4,
+        solver_strategy="mip",
+        use_hub_capacity=True,
+        use_co2=True,
+        use_empty_reposition=False,
+        annualize_fixed_cost=True,
+        carbon_price_per_ton=50.0,
+    )
+    assert cfg["name"] == "Custom KB2"
+    assert cfg["k_road"] == 0.4
+    assert cfg["solver_strategy"] == "MIP"
+    assert cfg["use_hub_capacity"] is True
+    assert cfg["use_co2"] is True
+    assert cfg["use_empty_reposition"] is False
+    assert cfg["annualize_fixed_cost"] is True
+    assert cfg["carbon_price_per_ton"] == 50.0
+
+
+def test_compute_pareto_and_mac_identifies_knee_point():
+    rows = [
+        {"scenario": "S0", "status": "optimal", "objective_value": 100.0, "co2_total": 100.0},
+        {"scenario": "S1", "status": "optimal", "objective_value": 120.0, "co2_total": 60.0},
+        {"scenario": "S2", "status": "optimal", "objective_value": 135.0, "co2_total": 40.0},
+        {"scenario": "S3", "status": "optimal", "objective_value": 300.0, "co2_total": 35.0},
+    ]
+    enriched = compute_pareto_and_mac(rows)
+    by_name = {r["scenario"]: r for r in enriched}
+    assert by_name["S1"]["incremental_mac"] == (120.0 - 100.0) / (100.0 - 60.0)
+    assert by_name["S2"]["is_pareto"] is True
+    assert by_name["S2"]["is_pareto_knee"] is True
 
 
 def test_summarize_optimal_response():

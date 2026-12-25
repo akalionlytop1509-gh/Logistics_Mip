@@ -264,7 +264,12 @@ with st.container(border=True):
         )
         use_co2 = st.toggle(
             "Tính phát thải CO₂", value=False,
-            help="Cần các khoá EF_road, EF_rail, EF_barge… và lambdaCO2 trong sheet Params.",
+            help="Cần các khoá EF_road, EF_rail, EF_barge… trong sheet Params.",
+        )
+        annualize_fixed_cost = st.toggle(
+            "Quy đổi vốn đầu tư hàng năm (EAC theo r, T)",
+            value=False,
+            help="Nhân FixedCost với hệ số thu hồi vốn CRF(r, T) từ sheet Params để đồng bộ kỳ tài chính 1 năm.",
         )
 
 params = {
@@ -274,6 +279,7 @@ params = {
     "use_co2": use_co2,
     "use_empty_reposition": use_empty_reposition,
     "empty_cost_ratio": empty_cost_pct / 100.0,
+    "annualize_fixed_cost": annualize_fixed_cost,
 }
 
 if (
@@ -332,9 +338,15 @@ k3.metric("Quy đổi container 40'", f"{viz_cont.teu_to_containers(metrics.get(
 k4.metric("Tuyến được dùng", f"{len(active_df)}", f"{n_new} tuyến đầu tư mới", delta_color="off")
 
 if cost_bd:
+    ann_info = response.get("annualization_info") or {}
+    eac_note = (
+        f" (EAC r={ann_info.get('discount_rate', 0.08)*100:.1f}%, T={ann_info.get('project_life_years', 30):.0f} năm, CRF={ann_info.get('crf', 1):.4f}; CAPEX gốc {money(cost_bd.get('raw_fixed_cost', 0), currency)})"
+        if ann_info.get("enabled") and cost_bd.get("raw_fixed_cost", 0) > 0
+        else ""
+    )
     st.caption(
         f"Cơ cấu chi phí: vận chuyển hàng **{money(cost_bd.get('transport_cost', 0), currency)}** · "
-        f"đầu tư mở tuyến **{money(cost_bd.get('fixed_cost', 0), currency)}** · "
+        f"đầu tư mở tuyến **{money(cost_bd.get('fixed_cost', 0), currency)}**{eac_note} · "
         f"chở rỗng **{money(cost_bd.get('empty_reposition_cost', 0), currency)}**"
         + (f" · CO₂ **{co2_total:,.2f} tấn**" if (run_params["use_co2"] and co2_total is not None) else "")
     )
@@ -498,10 +510,15 @@ with tab_analysis:
     st.divider()
     a1, a2 = st.columns(2)
     with a1:
-        st.markdown("#### Tỷ trọng phương thức (TEU)")
-        fig_pie = viz_charts.create_modal_split_pie_chart(metrics.get("Mode_Distribution", {}))
+        st.markdown("#### Tỷ trọng phương thức (TEU-km — hàng đầy)")
+        teu_km_dist = metrics.get("Mode_Distribution_TEU_km") or metrics.get("Mode_Distribution", {})
+        fig_pie = viz_charts.create_modal_split_pie_chart(teu_km_dist, unit_label="TEU-km")
         if fig_pie:
             st.plotly_chart(fig_pie, width="stretch")
+        st.caption(
+            f"Tính theo sản lượng luân chuyển hàng đầy (TEU-km), loại bỏ hoàn toàn tính lặp đa chặng và không trộn container rỗng. "
+            f"Tổng hàng thực O-D: {metrics.get('Total_Flow', 0):,.0f} TEU."
+        )
     with a2:
         fig_mode = viz_charts.create_container_by_mode_chart(results_df)
         if fig_mode:
@@ -525,17 +542,127 @@ with tab_analysis:
         with st.expander("Thông số container 40'"):
             st.dataframe(viz_cont.get_container_specs_dataframe(), width="stretch", hide_index=True)
 
-# ── TAB: SO SÁNH KỊCH BẢN ────────────────────────────────────────────────────
+# ── TAB: SO SÁNH KỊCH BẢN (THỦ CÔNG) ─────────────────────────────────────────
 with tab_compare:
-    st.markdown("#### So sánh các kịch bản chuẩn")
+    st.markdown("#### Tự thiết lập và so sánh kịch bản")
     st.caption(
-        "Chạy lần lượt các mức giới hạn đường bộ (100% → 0%) với MIP, công suất hub, CO₂ và điều tiết container rỗng đều bật "
-        "(hệ số chi phí chở rỗng lấy theo Bước 2)."
+        "Thêm từng kịch bản thủ công (hoặc lấy từ thiết lập Bước 2), chỉnh sửa trực tiếp trong bảng rồi bấm chạy. "
+        "Tỷ trọng đường bộ được tính theo TEU-km hàng đầy (không tính lặp đa chặng)."
     )
-    if st.button("▶ Chạy so sánh kịch bản", type="primary"):
+
+    st.session_state.setdefault("custom_scenarios", [])
+
+    with st.expander("➕ Thêm kịch bản mới vào danh sách", expanded=True):
+        with st.form("add_scenario_form", clear_on_submit=False):
+            sc1, sc2, sc3 = st.columns([2.0, 1.0, 1.0])
+            default_sc_name = f"Scenario {len(st.session_state['custom_scenarios'])}"
+            sc_name = sc1.text_input("Tên kịch bản", value=default_sc_name)
+            sc_k_road_pct = sc2.number_input("K-road (%)", min_value=0, max_value=100, value=100, step=5)
+            sc_strategy = sc3.selectbox("Phương pháp", ["MIP", "LP"], index=0)
+
+            sc5, sc6, sc7, sc8 = st.columns(4)
+            sc_hub = sc5.checkbox("Công suất Hub", value=True)
+            sc_co2 = sc6.checkbox("Tính CO₂", value=True)
+            sc_empty = sc7.checkbox("Container rỗng (Street-turn)", value=False)
+            sc_eac = sc8.checkbox("Quy đổi EAC (r, T)", value=False)
+
+            b_add, b_copy = st.columns([1, 1])
+            submitted_add = b_add.form_submit_button("➕ Thêm kịch bản", type="primary", use_container_width=True)
+            submitted_copy = b_copy.form_submit_button("📋 Thêm từ thiết lập Bước 2", use_container_width=True)
+
+            if submitted_add:
+                st.session_state["custom_scenarios"].append(
+                    scenario_manager.make_scenario_config(
+                        name=sc_name,
+                        k_road=sc_k_road_pct / 100.0,
+                        solver_strategy=sc_strategy,
+                        use_hub_capacity=sc_hub,
+                        use_co2=sc_co2,
+                        use_empty_reposition=sc_empty,
+                        empty_cost_ratio=params["empty_cost_ratio"],
+                        annualize_fixed_cost=sc_eac,
+                    )
+                )
+                st.rerun()
+            elif submitted_copy:
+                st.session_state["custom_scenarios"].append(
+                    scenario_manager.make_scenario_config(
+                        name=sc_name,
+                        k_road=params["k_road"],
+                        solver_strategy=params["solve_mode"],
+                        use_hub_capacity=params["use_hub_capacity"],
+                        use_co2=params["use_co2"],
+                        use_empty_reposition=params["use_empty_reposition"],
+                        empty_cost_ratio=params["empty_cost_ratio"],
+                        annualize_fixed_cost=params["annualize_fixed_cost"],
+                    )
+                )
+                st.rerun()
+
+    custom_list = st.session_state.get("custom_scenarios", [])
+    if custom_list:
+        cfg_df = pd.DataFrame(custom_list)
+        cfg_df["k_road_pct"] = (cfg_df["k_road"].astype(float) * 100.0).round(1)
+        edit_cols = [
+            "name", "k_road_pct", "solver_strategy", "use_hub_capacity",
+            "use_co2", "use_empty_reposition", "annualize_fixed_cost",
+        ]
+        edited_df = st.data_editor(
+            cfg_df[edit_cols],
+            num_rows="dynamic",
+            width="stretch",
+            hide_index=True,
+            key="scenario_queue_editor",
+            column_config={
+                "name": st.column_config.TextColumn("Tên kịch bản"),
+                "k_road_pct": st.column_config.NumberColumn("K-road (%)", min_value=0.0, max_value=100.0, step=5.0, format="%.0f%%"),
+                "solver_strategy": st.column_config.SelectboxColumn("Phương pháp", options=["MIP", "LP"]),
+                "use_hub_capacity": st.column_config.CheckboxColumn("Công suất Hub"),
+                "use_co2": st.column_config.CheckboxColumn("Tính CO₂"),
+                "use_empty_reposition": st.column_config.CheckboxColumn("Street-turn rỗng"),
+                "annualize_fixed_cost": st.column_config.CheckboxColumn("Quy đổi EAC"),
+            },
+        )
+        # Sync edits back to session_state
+        synced_list = []
+        for _, r in edited_df.iterrows():
+            if pd.isna(r.get("name")) or str(r.get("name")).strip() == "":
+                continue
+            synced_list.append(
+                scenario_manager.make_scenario_config(
+                    name=str(r["name"]),
+                    k_road=float(r.get("k_road_pct", 100.0)) / 100.0,
+                    solver_strategy=str(r.get("solver_strategy", "MIP")),
+                    use_hub_capacity=bool(r.get("use_hub_capacity", True)),
+                    use_co2=bool(r.get("use_co2", True)),
+                    use_empty_reposition=bool(r.get("use_empty_reposition", False)),
+                    empty_cost_ratio=params["empty_cost_ratio"],
+                    annualize_fixed_cost=bool(r.get("annualize_fixed_cost", False)),
+                )
+            )
+        st.session_state["custom_scenarios"] = synced_list
+        custom_list = synced_list
+    else:
+        st.info("Danh sách kịch bản đang trống. Hãy thêm ít nhất 1 kịch bản ở khung trên rồi bấm Giải.")
+
+    c_run, c_clear = st.columns([3, 1])
+    run_clicked = c_run.button(
+        "▶ Chạy so sánh kịch bản",
+        type="primary",
+        disabled=(len(custom_list) == 0),
+        use_container_width=True,
+    )
+    if c_clear.button("🗑️ Xóa toàn bộ", disabled=(len(custom_list) == 0), use_container_width=True):
+        st.session_state["custom_scenarios"] = []
+        st.session_state.pop("scenario_comparison_rows", None)
+        st.session_state.pop("scenario_comparison_errors", None)
+        st.session_state.pop("scenario_comparison_flows", None)
+        st.rerun()
+
+    if run_clicked and custom_list:
         rows, flows, errors = [], {}, []
         progress = st.progress(0)
-        for i, cfg in enumerate(scenario_manager.SCENARIOS, start=1):
+        for i, cfg in enumerate(custom_list, start=1):
             strategy = cfg.get("solver_strategy", "MIP")
             try:
                 res = api_client.optimize_network(
@@ -544,15 +671,26 @@ with tab_compare:
                     solve_mode=strategy,
                     use_hub_capacity=cfg["use_hub_capacity"],
                     use_co2=cfg["use_co2"],
-                    use_empty_reposition=cfg.get("use_empty_reposition", True),
+                    use_empty_reposition=cfg.get("use_empty_reposition", False),
                     empty_cost_ratio=cfg.get("empty_cost_ratio", params["empty_cost_ratio"]),
+                    annualize_fixed_cost=cfg.get("annualize_fixed_cost", False),
                 )
             except Exception as e:
                 errors.append(f"{cfg['name']}: {e}")
                 res = {"status": "error", "message": str(e), "objective_value": 0, "metrics": {}, "results_flow": []}
-            rows.append(scenario_manager.summarize_scenario_result(cfg["name"], res, k_road=cfg["k_road"], solver_strategy=strategy))
+            rows.append(
+                scenario_manager.summarize_scenario_result(
+                    cfg["name"],
+                    res,
+                    k_road=cfg["k_road"],
+                    solver_strategy=strategy,
+                    annualize_fixed_cost=cfg.get("annualize_fixed_cost", False),
+                    use_empty_reposition=cfg.get("use_empty_reposition", False),
+                )
+            )
             flows[cfg["name"]] = res.get("results_flow", [])
-            progress.progress(i / len(scenario_manager.SCENARIOS))
+            progress.progress(i / len(custom_list))
+        rows = scenario_manager.compute_pareto_and_mac(rows)
         st.session_state["scenario_comparison_rows"] = rows
         st.session_state["scenario_comparison_errors"] = errors
         st.session_state["scenario_comparison_flows"] = flows
@@ -561,27 +699,30 @@ with tab_compare:
     for err in st.session_state.get("scenario_comparison_errors", []):
         st.warning(err)
 
-    if not rows:
-        st.info("Bấm nút trên để chạy các kịch bản chuẩn.")
-    else:
+    if rows:
         sdf = pd.DataFrame(rows)
         sdf["co2_total"] = sdf["co2_total"].fillna(0)
         sdf["k_road_pct"] = sdf["k_road_limit"].astype(float) * 100
-        show = sdf[["scenario", "status", "k_road_pct", "objective_value", "co2_total", "total_flow",
-                    "active_routes", "road_share_pct", "road_flow", "rail_flow", "water_flow"]]
+        display_cols = [
+            "scenario", "status", "k_road_pct", "road_share_teu_km_pct",
+            "transport_cost", "fixed_cost", "objective_value",
+            "co2_total", "incremental_mac", "active_routes",
+        ]
+        show = sdf[[c for c in display_cols if c in sdf.columns]]
+        money_col_fmt = "dollar" if currency == "USD" else "localized"
         st.dataframe(
             show, width="stretch", hide_index=True,
             column_config={
-                "scenario": "Kịch bản", "status": "Trạng thái",
-                "k_road_pct": st.column_config.NumberColumn("Giới hạn đường bộ", format="%.0f%%"),
-                "objective_value": st.column_config.NumberColumn(f"Chi phí ({currency})", format="dollar" if currency == "USD" else "localized"),
+                "scenario": "Kịch bản",
+                "status": "Trạng thái",
+                "k_road_pct": st.column_config.NumberColumn("K-road", format="%.0f%%"),
+                "road_share_teu_km_pct": st.column_config.NumberColumn("Road % (TEU-km)", format="%.1f%%"),
+                "transport_cost": st.column_config.NumberColumn(f"Vận chuyển ({currency})", format=money_col_fmt),
+                "fixed_cost": st.column_config.NumberColumn(f"Đầu tư ({currency})", format=money_col_fmt),
+                "objective_value": st.column_config.NumberColumn(f"Tổng chi phí ({currency})", format=money_col_fmt),
                 "co2_total": st.column_config.NumberColumn("CO₂ (tấn)", format="%.2f"),
-                "total_flow": st.column_config.NumberColumn("Tổng TEU", format="localized"),
+                "incremental_mac": st.column_config.NumberColumn(f"MAC ({currency}/tấn)", format="%.1f"),
                 "active_routes": "Số tuyến",
-                "road_share_pct": st.column_config.NumberColumn("Tỷ trọng đường bộ", format="%.1f%%"),
-                "road_flow": st.column_config.NumberColumn("Road (TEU)", format="localized"),
-                "rail_flow": st.column_config.NumberColumn("Rail (TEU)", format="localized"),
-                "water_flow": st.column_config.NumberColumn("Thuỷ (TEU)", format="localized"),
             },
         )
         feasible = sdf[sdf["status"] == "optimal"].copy()
@@ -591,15 +732,25 @@ with tab_compare:
                 st.plotly_chart(viz_charts.create_scenario_cost_chart(feasible, currency=currency), width="stretch")
             has_co2 = feasible["co2_total"].sum() > 0
             with g2:
-                if has_co2:
-                    st.plotly_chart(viz_charts.create_scenario_co2_chart(feasible, currency=currency), width="stretch")
+                fig_stack = viz_charts.create_scenario_modal_split_stacked_bar(feasible)
+                if fig_stack:
+                    st.plotly_chart(fig_stack, width="stretch")
                 else:
                     st.plotly_chart(viz_charts.create_scenario_road_chart(feasible), width="stretch")
+
             if has_co2:
-                fig_social = viz_charts.create_scenario_social_cost_chart(feasible, currency=currency)
-                if fig_social:
-                    st.markdown("#### 🌿 Điểm cân bằng chi phí – phát thải")
-                    st.plotly_chart(fig_social, width="stretch")
+                st.markdown("#### 🌿 Phân tích đánh đổi Pareto & Độ nhạy giá Carbon thực tế")
+                p1, p2 = st.columns(2)
+                with p1:
+                    fig_pareto = viz_charts.create_pareto_tradeoff_chart(feasible, currency=currency)
+                    if fig_pareto:
+                        st.plotly_chart(fig_pareto, width="stretch")
+                with p2:
+                    fig_carbon_sens = viz_charts.create_carbon_sensitivity_social_cost_chart(
+                        feasible, carbon_prices=(0, 50, 100, 190), currency=currency
+                    )
+                    if fig_carbon_sens:
+                        st.plotly_chart(fig_carbon_sens, width="stretch")
 
             e1, e2 = st.columns(2)
             with e1:

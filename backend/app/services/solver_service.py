@@ -45,6 +45,10 @@ def run_optimization(
     use_co2: bool = False,
     use_empty_reposition: bool = False,
     empty_cost_ratio: float = 0.7,
+    annualize_fixed_cost: bool = False,
+    discount_rate: float = None,
+    project_life_years: float = None,
+    carbon_price_per_ton: float = None,
 ):
     """
     Orchestrates the optimization process:
@@ -68,6 +72,10 @@ def run_optimization(
             use_co2=use_co2,
             use_empty_reposition=use_empty_reposition,
             empty_cost_ratio=empty_cost_ratio,
+            annualize_fixed_cost=annualize_fixed_cost,
+            discount_rate=discount_rate,
+            project_life_years=project_life_years,
+            carbon_price_per_ton=carbon_price_per_ton,
         )
     except Exception as e:
         raise ValueError(f"Failed to initialize optimizer: {str(e)}")
@@ -185,6 +193,7 @@ def run_optimization(
         "objective_value": obj_val,
         "co2_total": co2_total,
         "cost_breakdown": optimizer.cost_breakdown,
+        "annualization_info": optimizer.annualization_info,
         "empty_metrics": empty_metrics,
         "container_summary": container_summary,
         "warnings": validation_warnings,

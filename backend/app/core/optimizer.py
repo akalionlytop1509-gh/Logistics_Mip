@@ -4,6 +4,16 @@ import pandas as pd
 from ortools.linear_solver import pywraplp
 
 
+def _compute_crf(r: float, T: float) -> float:
+    """Capital Recovery Factor CRF(r, T) = r*(1+r)^T / ((1+r)^T - 1) to annualize CAPEX."""
+    if T is None or T <= 0:
+        return 1.0
+    if r is None or r <= 0:
+        return 1.0 / float(T)
+    factor = (1.0 + float(r)) ** float(T)
+    return float(r) * factor / (factor - 1.0)
+
+
 class HubLogisticsOptimizer:
     def __init__(
         self,
@@ -13,11 +23,19 @@ class HubLogisticsOptimizer:
         use_co2=False,
         use_empty_reposition=False,
         empty_cost_ratio=0.7,
+        annualize_fixed_cost=False,
+        discount_rate=None,
+        project_life_years=None,
+        carbon_price_per_ton=None,
     ):
         self.k_road = float(k_road) if k_road is not None else 1.0
         self.use_co2 = bool(use_co2)
         self.use_empty_reposition = bool(use_empty_reposition)
         self.empty_cost_ratio = float(empty_cost_ratio)
+        self.annualize_fixed_cost = bool(annualize_fixed_cost)
+        self._discount_rate_override = discount_rate
+        self._project_life_override = project_life_years
+        self._carbon_price_override = carbon_price_per_ton
         self.hub_capacity = hub_capacity or {}
 
         self.last_flow_breakdown = {}
@@ -212,6 +230,33 @@ class HubLogisticsOptimizer:
         self.domestic_demand_total = sum(
             demand for node, demand in self.demand_map.items()
             if node not in self.port_nodes
+        )
+
+        self.discount_rate = (
+            float(self._discount_rate_override)
+            if self._discount_rate_override is not None
+            else self._get_param_ci('discountrate (r)', 'discountrate', 'discount_rate', 'r', default=0.08)
+        )
+        self.project_life_years = (
+            float(self._project_life_override)
+            if self._project_life_override is not None
+            else self._get_param_ci('projectlife (t)', 'projectlife', 'project_life', 't', default=30.0)
+        )
+        self.crf = (
+            _compute_crf(self.discount_rate, self.project_life_years)
+            if self.annualize_fixed_cost
+            else 1.0
+        )
+        self.annualization_info = {
+            'enabled': self.annualize_fixed_cost,
+            'discount_rate': float(self.discount_rate),
+            'project_life_years': float(self.project_life_years),
+            'crf': round(float(self.crf), 6),
+        }
+        self.carbon_price_per_ton = (
+            float(self._carbon_price_override)
+            if self._carbon_price_override is not None
+            else self._get_param_ci('carbonprice_usd_per_ton', 'carbonprice', 'carbon_price', 'lambdaco2', 'lambda_co2', default=0.0)
         )
 
     def _get_param_ci(self, *keys, default=None):
@@ -490,20 +535,20 @@ class HubLogisticsOptimizer:
 
     def _add_side_constraints(self, solver, dom, exp, mt):
         all_modes = {str(m).lower() for (_, _, m) in dom}
-        total_network_flow = sum(
-            dom[key] + exp[key] + (mt[key] if self.use_empty_reposition else 0)
+        total_loaded_teu_km = sum(
+            (dom[key] + exp[key]) * self.arc_lookup[key]['dist']
             for key in dom
         )
 
         for mode_name in all_modes:
             k_val = self._mode_limit_value(mode_name)
             if k_val is not None:
-                mode_flow = sum(
-                    dom[key] + exp[key] + (mt[key] if self.use_empty_reposition else 0)
+                mode_loaded_teu_km = sum(
+                    (dom[key] + exp[key]) * self.arc_lookup[key]['dist']
                     for key in dom
                     if str(key[2]).lower() == mode_name
                 )
-                solver.Add(mode_flow <= total_network_flow * float(k_val))
+                solver.Add(mode_loaded_teu_km <= total_loaded_teu_km * float(k_val))
 
         for hub_node, cap_val in self.hub_capacity.items():
             matched = next(
@@ -515,12 +560,20 @@ class HubLogisticsOptimizer:
                 None,
             )
             if matched and cap_val is not None and float(cap_val) > 0:
-                hub_inflow = sum(
-                    dom[key] + exp[key] + (mt[key] if self.use_empty_reposition else 0)
-                    for key in dom
-                    if key[1] == matched
-                )
-                solver.Add(hub_inflow <= float(cap_val))
+                if matched in self.port_nodes:
+                    # Port throughput = export inflow arriving at port + domestic import outflow leaving port
+                    port_throughput = (
+                        sum(exp[key] for key in dom if key[1] == matched)
+                        + sum(dom[key] for key in dom if key[0] == matched)
+                    )
+                    solver.Add(port_throughput <= float(cap_val))
+                else:
+                    hub_inflow = sum(
+                        dom[key] + exp[key] + (mt[key] if self.use_empty_reposition else 0)
+                        for key in dom
+                        if key[1] == matched
+                    )
+                    solver.Add(hub_inflow <= float(cap_val))
 
         if self.use_co2:
             raw_emax = self._get_param_ci('e_max', 'emax')
@@ -539,29 +592,31 @@ class HubLogisticsOptimizer:
                     solver.Add(sum(ef_terms) <= float(raw_emax) * 1000.0)
 
     def _set_objective(self, objective, dom, exp, mt, y, fixed_y):
-        lambda_co2 = self._get_param_ci('lambdaco2', 'lambda_co2', default=0.0) if self.use_co2 else 0.0
+        carbon_price = self.carbon_price_per_ton if self.use_co2 else 0.0
         fixed_cost_offset = 0.0
 
         for u, v, m, _, uc, dist, fc, _ in self.arc_tuples:
             key = (u, v, m)
             ef = float(self.emission_factors.get(str(m).lower(), 0))
             loaded_coeff = (uc * dist) + (self.loop_penalty * dist)
-            if self.use_co2 and ef > 0 and lambda_co2 > 0:
-                loaded_coeff += ef * dist * lambda_co2
+            if self.use_co2 and ef > 0 and carbon_price > 0:
+                # ef is kg CO2/TEU-km -> /1000 tons; carbon_price is USD/ton CO2
+                loaded_coeff += (ef * dist / 1000.0) * carbon_price
 
             objective.SetCoefficient(dom[key], loaded_coeff)
             objective.SetCoefficient(exp[key], loaded_coeff)
 
             if self.use_empty_reposition:
                 empty_coeff = (self.empty_cost_ratio * uc * dist) + (self.loop_penalty * dist)
-                if self.use_co2 and ef > 0 and lambda_co2 > 0:
-                    empty_coeff += self.empty_cost_ratio * ef * dist * lambda_co2
+                if self.use_co2 and ef > 0 and carbon_price > 0:
+                    empty_coeff += self.empty_cost_ratio * (ef * dist / 1000.0) * carbon_price
                 objective.SetCoefficient(mt[key], empty_coeff)
 
+            fc_eff = float(fc) * self.crf
             if y is not None:
-                objective.SetCoefficient(y[key], float(fc))
+                objective.SetCoefficient(y[key], fc_eff)
             elif fixed_y is not None and fixed_y.get(key, 0) == 1:
-                fixed_cost_offset += float(fc)
+                fixed_cost_offset += fc_eff
 
         if fixed_cost_offset > 0:
             objective.SetOffset(fixed_cost_offset)
@@ -569,11 +624,12 @@ class HubLogisticsOptimizer:
     def _build_result_rows(self, get_dom, get_exp, get_mt, get_y, include_fixed: bool):
         rows = []
         self.last_flow_breakdown = {}
-        lambda_co2 = self._get_param_ci('lambdaco2', 'lambda_co2', default=0.0) if self.use_co2 else 0.0
+        carbon_price = self.carbon_price_per_ton if self.use_co2 else 0.0
 
         total_transport_cost = 0.0
         total_empty_cost = 0.0
         total_fixed_cost = 0.0
+        total_raw_fixed_cost = 0.0
         total_co2_penalty_cost = 0.0
 
         for u, v, m, _, uc, dist, fc, _ in self.arc_tuples:
@@ -597,16 +653,18 @@ class HubLogisticsOptimizer:
 
             var_transport = loaded_flow * uc * dist
             var_empty = mt_flow * self.empty_cost_ratio * uc * dist
-            arc_fixed = float(fc) if (include_fixed and is_open) else 0.0
+            raw_arc_fixed = float(fc) if (include_fixed and is_open) else 0.0
+            arc_fixed = raw_arc_fixed * self.crf
             arc_real_cost = var_transport + var_empty + arc_fixed
 
             ef = float(self.emission_factors.get(str(m).lower(), 0))
             co2_tons = ((loaded_flow + self.empty_cost_ratio * mt_flow) * ef * dist / 1000.0) if (self.use_co2 and ef > 0) else 0.0
-            co2_pen = ((loaded_flow + self.empty_cost_ratio * mt_flow) * ef * dist * lambda_co2) if (self.use_co2 and ef > 0 and lambda_co2 > 0) else 0.0
+            co2_pen = (co2_tons * carbon_price) if (self.use_co2 and carbon_price > 0) else 0.0
 
             total_transport_cost += var_transport
             total_empty_cost += var_empty
             total_fixed_cost += arc_fixed
+            total_raw_fixed_cost += raw_arc_fixed
             total_co2_penalty_cost += co2_pen
 
             has_dom = dom_flow > 1e-6
@@ -627,7 +685,11 @@ class HubLogisticsOptimizer:
                 'From': u,
                 'To': v,
                 'Mode': m,
+                'Distance': round(dist, 2),
                 'Flow': clean_total,
+                'Loaded_Flow': round(loaded_flow, 2),
+                'Loaded_TEU_km': round(loaded_flow * dist, 2),
+                'Empty_TEU_km': round(mt_flow * dist, 2),
                 'Domestic_Flow': round(dom_flow, 2),
                 'Export_Flow': round(exp_flow, 2),
                 'Empty_Flow': round(mt_flow, 2),
@@ -636,8 +698,10 @@ class HubLogisticsOptimizer:
                 # 0 = tuyến hiện trạng (FixedCost = 0 trong Excel), 1 = tuyến cần đầu tư mới (FixedCost > 0)
                 'New_Investment': 1 if float(fc or 0) > 0 else 0,
                 'Is_Export': 1 if (has_exp or v in self.port_nodes) else 0,
+                'Variable_Cost': round(var_transport, 4),
                 'Cost': round(arc_real_cost, 4),
                 'FixedCost': round(arc_fixed, 4),
+                'Raw_FixedCost': round(raw_arc_fixed, 4),
                 'Empty_Cost': round(var_empty, 4),
             }
             if self.use_co2:
@@ -649,6 +713,9 @@ class HubLogisticsOptimizer:
             'transport_cost': round(total_transport_cost, 2),
             'empty_reposition_cost': round(total_empty_cost, 2),
             'fixed_cost': round(total_fixed_cost, 2),
+            'raw_fixed_cost': round(total_raw_fixed_cost, 2),
+            'crf': round(float(self.crf), 6),
+            'annualize_fixed_cost': self.annualize_fixed_cost,
             'co2_penalty_cost': round(total_co2_penalty_cost, 2),
             'total_real_cost': round(total_real_cost, 2),
         }

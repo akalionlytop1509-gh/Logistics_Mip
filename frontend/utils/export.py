@@ -68,9 +68,11 @@ def generate_scenario_excel(summary_df, scenario_flows_dict, currency="VND"):
     
     # Create overview table header
     headers1 = [
-        "Scenario", "Status", "K-road Scenario", f"Objective Cost ({currency})", "CO₂ Emissions (tons)", 
-        "Road Share (Actual)", "Total Flow (TEU)", "Active Routes", 
-        "Domestic (TEU)", "Export (TEU)"
+        "Scenario", "Status", "K-road Scenario",
+        f"Variable Cost ({currency})", f"Fixed Cost EAC ({currency})", f"Empty Cost ({currency})",
+        f"Total Cost ({currency})", "CO₂ Emissions (tons)", "MAC (USD/ton)",
+        "Road Share (TEU-km)", "Total Flow (TEU)", "Active Routes",
+        "Domestic (TEU)", "Export (TEU)",
     ]
     
     start_row = 5
@@ -112,16 +114,23 @@ def generate_scenario_excel(summary_df, scenario_flows_dict, currency="VND"):
         if pd.isna(co2_val) or co2_val is None:
             co2_val = 0
             
+        mac_val = row.get("incremental_mac")
+        mac_num = float(mac_val) if (mac_val is not None and pd.notna(mac_val)) else 0.0
+        road_pct_val = row.get("road_share_teu_km_pct", row.get("road_share_pct", 0))
         num_format_cost = '$#,##0.00' if currency == "USD" else '#,##0'
         metrics_mapping = [
             (3, row.get("k_road_limit", 0), '0.0%'),
-            (4, row.get("objective_value", 0), num_format_cost),
-            (5, co2_val, '#,##0'),
-            (6, row.get("road_share_pct", 0) / 100.0, '0.0%'),
-            (7, row.get("total_flow", 0), '#,##0'),
-            (8, row.get("active_routes", 0), '#,##0'),
-            (9, row.get("domestic_flow", 0), '#,##0'),
-            (10, row.get("export_flow", 0), '#,##0'),
+            (4, row.get("transport_cost", 0), num_format_cost),
+            (5, row.get("fixed_cost", 0), num_format_cost),
+            (6, row.get("empty_cost", 0), num_format_cost),
+            (7, row.get("objective_value", 0), num_format_cost),
+            (8, co2_val, '#,##0.00'),
+            (9, mac_num, '#,##0.0'),
+            (10, float(road_pct_val or 0) / 100.0, '0.0%'),
+            (11, row.get("total_flow", 0), '#,##0'),
+            (12, row.get("active_routes", 0), '#,##0'),
+            (13, row.get("domestic_flow", 0), '#,##0'),
+            (14, row.get("export_flow", 0), '#,##0'),
         ]
         
         for col_c, val, num_format in metrics_mapping:
@@ -143,7 +152,7 @@ def generate_scenario_excel(summary_df, scenario_flows_dict, currency="VND"):
     chart1.width = 14
     chart1.height = 8.5
     
-    data1 = Reference(ws1, min_col=4, min_row=start_row, max_row=start_row + len(summary_df))
+    data1 = Reference(ws1, min_col=7, min_row=start_row, max_row=start_row + len(summary_df))
     cats1 = Reference(ws1, min_col=1, min_row=start_row + 1, max_row=start_row + len(summary_df))
     chart1.add_data(data1, titles_from_data=True)
     chart1.set_categories(cats1)
@@ -201,9 +210,10 @@ def generate_scenario_excel(summary_df, scenario_flows_dict, currency="VND"):
             else:
                 df_routes[sc_name] = 0.0
                 
-        # Fill 0 for scenarios not passing through that route
+        # Fill 0 for scenarios not passing through that route and drop rows that are all zero
         sc_names = list(scenario_flows_dict.keys())
         df_routes[sc_names] = df_routes[sc_names].fillna(0.0)
+        df_routes = df_routes[df_routes[sc_names].max(axis=1) > 1e-6].copy()
         df_routes.sort_values(by=["From", "To", "Mode"], inplace=True)
         
         # Headers for sheet 2
@@ -257,10 +267,10 @@ def generate_scenario_excel(summary_df, scenario_flows_dict, currency="VND"):
     
     ws3["A2"] = "TRANSPORT MODE STRUCTURE AND ALLOCATION"
     ws3["A2"].font = title_font
-    ws3["A3"] = "Compare total allocated flow (TEU) by mode across scenarios"
+    ws3["A3"] = "Compare loaded transport output (TEU-km) by mode across scenarios (no multi-leg double-counting)"
     ws3["A3"].font = subtitle_font
     
-    headers3 = ["Scenario", "Road", "Rail", "Water/Sea", "Total"]
+    headers3 = ["Scenario", "Road (TEU-km)", "Rail (TEU-km)", "Water/Sea (TEU-km)", "Total (TEU-km)"]
     for col_idx, header in enumerate(headers3, start=1):
         cell = ws3.cell(row=5, column=col_idx, value=header)
         cell.font = header_font
@@ -282,9 +292,9 @@ def generate_scenario_excel(summary_df, scenario_flows_dict, currency="VND"):
         c_sc.border = thin_border
         c_sc.alignment = Alignment(horizontal="left", vertical="center")
         
-        road = float(row.get("road_flow", 0))
-        rail = float(row.get("rail_flow", 0))
-        water = float(row.get("water_flow", 0))
+        road = float(row.get("road_teu_km", row.get("road_flow", 0)) or 0)
+        rail = float(row.get("rail_teu_km", row.get("rail_flow", 0)) or 0)
+        water = float(row.get("water_teu_km", row.get("water_flow", 0)) or 0)
         total = road + rail + water
         
         split_data = [

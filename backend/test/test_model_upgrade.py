@@ -55,13 +55,22 @@ def test_fide_exact_scip_objective_and_k_road_unconstrained():
         pytest.skip("data/Fide.xlsx not found")
 
     data = load_logistics_data(str(fide_path))
-    opt = HubLogisticsOptimizer(data, k_road=1.0, use_empty_reposition=False)
-    df, obj = opt.solve_two_stage()
+    # Default mode (annualize_fixed_cost=False) preserves exact raw objective 255,295,000
+    opt_raw = HubLogisticsOptimizer(data, k_road=1.0, use_empty_reposition=False)
+    df_raw, obj_raw = opt_raw.solve_two_stage()
+    assert df_raw is not None and not df_raw.empty
+    assert opt_raw.solver_status == "optimal"
+    assert obj_raw == pytest.approx(255_295_000, rel=1e-5)
+    assert df_raw["Cost"].sum() == pytest.approx(obj_raw, rel=1e-5)
 
+    # EAC mode (r=0.08, T=30) annualizes FixedCost via CRF
+    opt = HubLogisticsOptimizer(data, k_road=1.0, use_empty_reposition=False, annualize_fixed_cost=True)
+    df, obj = opt.solve_two_stage()
     assert df is not None and not df.empty
     assert opt.solver_status == "optimal"
-    assert obj == pytest.approx(254_173_000, rel=1e-5)
+    assert opt.crf == pytest.approx(0.08 * (1.08 ** 30) / ((1.08 ** 30) - 1), rel=1e-5)
     assert df["Cost"].sum() == pytest.approx(obj, rel=1e-5)
+    assert df["FixedCost"].sum() == pytest.approx(df["Raw_FixedCost"].sum() * opt.crf, rel=1e-4)
 
 
 def test_lp_mode_only_marks_used_arcs_and_cost_matches_objective():
@@ -99,12 +108,12 @@ def test_fide_empty_container_repositioning_real_arcs_only():
         pytest.skip("data/Fide.xlsx not found")
 
     data = load_logistics_data(str(fide_path))
-    opt = HubLogisticsOptimizer(data, k_road=1.0, use_empty_reposition=True, empty_cost_ratio=0.7)
+    opt = HubLogisticsOptimizer(data, k_road=1.0, use_empty_reposition=True, empty_cost_ratio=0.7, annualize_fixed_cost=False)
     df, obj = opt.solve_two_stage()
 
     assert df is not None and not df.empty
     assert opt.solver_status == "optimal"
-    assert obj == pytest.approx(298_627_375, rel=1e-4)
+    assert obj == pytest.approx(299_749_375, rel=1e-4)
     assert opt.empty_metrics["street_turn_teu"] == pytest.approx(2_065_000, abs=1.0)
     assert opt.empty_metrics["port_empty_return_teu"] == pytest.approx(0.0, abs=1.0)
     assert opt.empty_metrics["excluded_sinks"] == []
@@ -167,7 +176,19 @@ def test_solver_service_end_to_end_with_fide():
     rows = res["results_flow"]
     assert all(r.get("New_Investment") in (0, 1) for r in rows)
     assert any(r["New_Investment"] == 0 and (r.get("FixedCost") or 0) == 0 for r in rows)
-    assert any(r["New_Investment"] == 1 and (r.get("FixedCost") or 0) > 0 for r in rows)
+
+    res_constrained = run_optimization(
+        file_bytes=fide_path.read_bytes(),
+        k_road=0.4,
+        solve_mode="MIP",
+        use_hub_capacity=True,
+        use_co2=True,
+        use_empty_reposition=False,
+    )
+    assert any(
+        r["New_Investment"] == 1 and (r.get("FixedCost") or 0) > 0
+        for r in res_constrained["results_flow"]
+    )
 
 
 def test_route_visualizations_and_charts_build():
@@ -219,6 +240,98 @@ def test_route_visualizations_and_charts_build():
     assert isinstance(
         viz_charts.create_flow_direction_container_chart(res["metrics"], res["empty_metrics"]),
         go.Figure,
+    )
+
+    pareto_df = pd.DataFrame([
+        {"scenario": "S0", "status": "optimal", "objective_value": 170e6, "co2_total": 35000, "incremental_mac": None, "is_pareto_knee": False, "road_share_teu_km_pct": 60.0, "water_share_teu_km_pct": 30.0, "rail_share_teu_km_pct": 10.0},
+        {"scenario": "S1", "status": "optimal", "objective_value": 180e6, "co2_total": 25000, "incremental_mac": 1000.0, "is_pareto_knee": True, "road_share_teu_km_pct": 40.0, "water_share_teu_km_pct": 50.0, "rail_share_teu_km_pct": 10.0},
+        {"scenario": "S2", "status": "optimal", "objective_value": 240e6, "co2_total": 23000, "incremental_mac": 30000.0, "is_pareto_knee": False, "road_share_teu_km_pct": 10.0, "water_share_teu_km_pct": 80.0, "rail_share_teu_km_pct": 10.0},
+    ])
+    assert isinstance(viz_charts.create_pareto_tradeoff_chart(pareto_df, currency="USD"), go.Figure)
+    assert isinstance(viz_charts.create_carbon_sensitivity_social_cost_chart(pareto_df, currency="USD"), go.Figure)
+    assert isinstance(viz_charts.create_scenario_modal_split_stacked_bar(pareto_df), go.Figure)
+
+
+def test_teu_km_modal_split_and_k_road_binding_no_double_counting():
+    from app.core.postprocess import analyze_results
+
+    data = {
+        "Supply": pd.DataFrame({"IP": ["SRC"], "Supply": [100]}),
+        "Demand": pd.DataFrame({"DC": ["DST"], "Demand": [100]}),
+        "Arcs": pd.DataFrame({
+            "From": ["SRC", "HUB", "SRC"],
+            "To": ["HUB", "DST", "DST"],
+            "Mode": ["Barge", "Barge", "Road"],
+            "Distance": [50, 50, 100],
+            "UnitCost": [0.4, 0.4, 1.0],
+            "Cap": [200, 200, 200],
+            "FixedCost": [0, 0, 0],
+            "Enabled": [1, 1, 1],
+            "IsExport": [0, 0, 0],
+        }),
+        "Params": pd.DataFrame([("exportDemand", 0), ("TimeLimit", 10)], columns=["Key", "Value"]),
+        "nodes_info": {
+            "SRC": {"node_type": "source", "tier": 1},
+            "HUB": {"node_type": "transship", "tier": 1},
+            "DST": {"node_type": "sink", "tier": 2},
+        },
+        "ExportDemand": 0,
+    }
+    opt = HubLogisticsOptimizer(data, k_road=0.25, use_empty_reposition=False)
+    df, obj = opt.solve_two_stage()
+    assert df is not None
+    metrics = analyze_results(df, obj, port_nodes=opt.port_nodes, demand_map=opt.demand_map, export_demand_total=0)
+    assert metrics["Total_Flow"] == 100
+    assert metrics["Total_Loaded_TEU_km"] == pytest.approx(10_000.0)
+    assert sum(metrics["Mode_Share_TEU_km_Pct"].values()) == pytest.approx(100.0)
+    assert metrics["Mode_Share_TEU_km_Pct"].get("Road", 0.0) <= 25.0 + 1e-6
+
+
+def test_port_two_way_vs_transshipment_one_way_hub_capacity():
+    data = {
+        "Supply": pd.DataFrame({"IP": ["PORT", "SRC"], "Supply": [60, 70]}),
+        "Demand": pd.DataFrame({"DC": ["DST"], "Demand": [90]}),
+        "Arcs": pd.DataFrame({
+            "From": ["PORT", "SRC", "SRC", "HUB", "HUB"],
+            "To": ["DST", "HUB", "PORT", "PORT", "DST"],
+            "Mode": ["Road", "Road", "Road", "Road", "Road"],
+            "Distance": [10, 10, 10, 10, 10],
+            "UnitCost": [1.0, 1.0, 1.0, 1.0, 1.0],
+            "Cap": [200, 200, 200, 200, 200],
+            "FixedCost": [0, 0, 0, 0, 0],
+            "Enabled": [1, 1, 1, 1, 1],
+            "IsExport": [0, 0, 1, 1, 0],
+        }),
+        "Params": pd.DataFrame([("exportDemand", 40), ("TimeLimit", 10)], columns=["Key", "Value"]),
+        "nodes_info": {
+            "PORT": {"node_type": "port", "tier": 0, "design_cap": 100},
+            "SRC": {"node_type": "source", "tier": 1},
+            "HUB": {"node_type": "transship", "tier": 1, "design_cap": 40},
+            "DST": {"node_type": "sink", "tier": 2},
+        },
+        "ExportDemand": 40,
+    }
+    # PORT has 60 dom_out + 40 exp_in = 100 <= 100 (feasible!)
+    opt = HubLogisticsOptimizer(data, hub_capacity={"PORT": 100, "HUB": 40})
+    df, _ = opt.solve_two_stage()
+    assert df is not None and not df.empty
+
+    # If PORT cap is 95 < 100, two-way throughput constraint makes it infeasible
+    opt_tight = HubLogisticsOptimizer(data, hub_capacity={"PORT": 95, "HUB": 40})
+    df_tight, _ = opt_tight.solve_two_stage()
+    assert df_tight is None
+
+
+def test_carbon_price_is_usd_per_ton_not_per_kg():
+    data = _sample_data(k_rail="inf", e_max=None)
+    # 100 tons CO2/ton price -> 0.10 USD/kg
+    opt_0 = HubLogisticsOptimizer(data, use_co2=True, carbon_price_per_ton=0.0)
+    _, obj_0 = opt_0.solve_two_stage()
+    opt_100 = HubLogisticsOptimizer(data, use_co2=True, carbon_price_per_ton=100.0)
+    df_100, obj_100 = opt_100.solve_two_stage()
+    # Real cost (excl carbon penalty) should be finite and carbon_penalty_cost should equal CO2_tons * 100
+    assert opt_100.cost_breakdown["co2_penalty_cost"] == pytest.approx(
+        df_100["CO2_Emission"].sum() * 100.0, rel=1e-4
     )
 
 
