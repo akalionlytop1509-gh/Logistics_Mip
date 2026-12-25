@@ -12,6 +12,9 @@ if sys.stdout and hasattr(sys.stdout, "reconfigure"):
     except Exception:
         pass
 
+import importlib
+import inspect
+
 import streamlit as st
 import pandas as pd
 
@@ -21,6 +24,27 @@ import scenario_manager
 import components.map as viz_map
 import components.charts as viz_charts
 import components.containers as viz_cont
+
+if "annualize_fixed_cost" not in inspect.signature(api_client.optimize_network).parameters:
+    for _mod_name in (
+        "app.core.optimizer",
+        "app.core.postprocess",
+        "app.services.solver_service",
+        "api_client",
+        "scenario_manager",
+        "components.charts",
+        "utils.export",
+    ):
+        _mod = sys.modules.get(_mod_name)
+        if _mod is not None:
+            try:
+                importlib.reload(_mod)
+            except Exception:
+                pass
+    api_client = importlib.reload(api_client)
+    scenario_manager = importlib.reload(scenario_manager)
+    viz_charts = importlib.reload(viz_charts)
+    st.cache_data.clear()
 
 
 # ─────────────────────────────────────────────────────────────────────────────
